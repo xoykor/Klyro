@@ -234,8 +234,13 @@ pub fn show_tab_context_menu(
                 if let Some((id, u, incog)) = created {
                     let xid = extract_xid(&vp);
                     let mut h = host.borrow_mut();
-                    h.ensure_browser(id, &u, incog, xid);
-                    h.set_active_tab(id);
+                    if crate::ui::is_blank_or_internal(&u) {
+                        h.set_active_tab(id);
+                        h.release_focus_to_gtk(xid);
+                    } else {
+                        h.ensure_browser(id, &u, incog, xid);
+                        h.set_active_tab(id);
+                    }
                 }
                 rb();
             }),

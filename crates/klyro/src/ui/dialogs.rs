@@ -917,65 +917,41 @@ pub fn show_firefox_import_dialog(parent: &adw::ApplicationWindow, state: Shared
     win.present();
 }
 
-/// Diálogo de Favoritos & Histórico.
-pub fn show_library_dialog(
-    parent: &adw::ApplicationWindow,
+/// Visão nativa completa de uma aba interna (`klyro://settings`) com sub-abas.
+pub struct SettingsTabView {
+    pub root: gtk::Widget,
+    pub stack: adw::ViewStack,
+    pub refresh_all: Rc<dyn Fn()>,
+}
+
+/// Constrói o conteúdo da sub-aba **Favoritos** (reutilizável na aba interna e em diálogos).
+pub fn build_bookmarks_content(
     state: SharedState,
     open_url: Rc<dyn Fn(String)>,
-) {
-    let win = make_dialog_window(parent, "Favoritos e Histórico", 640, 520);
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let header = adw::HeaderBar::new();
-    let stack = adw::ViewStack::new();
-    let switcher = adw::ViewSwitcher::builder().stack(&stack).build();
-    header.set_title_widget(Some(&switcher));
-    root.append(&header);
-
-    // Aba Favoritos
+    on_open_done: Option<Rc<dyn Fn()>>,
+) -> (gtk::Widget, Rc<dyn Fn()>) {
     let bm_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    bm_box.set_margin_top(10);
-    bm_box.set_margin_bottom(10);
-    bm_box.set_margin_start(12);
-    bm_box.set_margin_end(12);
-    let bm_search = gtk::SearchEntry::builder().placeholder_text("Buscar favoritos...").build();
+    bm_box.set_margin_top(12);
+    bm_box.set_margin_bottom(12);
+    bm_box.set_margin_start(14);
+    bm_box.set_margin_end(14);
+
+    let bm_search = gtk::SearchEntry::builder()
+        .placeholder_text("Buscar favoritos...")
+        .build();
     let bm_scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
     let bm_list = gtk::ListBox::new();
     bm_list.add_css_class("boxed-list");
+    bm_list.set_selection_mode(gtk::SelectionMode::None);
     bm_scroll.set_child(Some(&bm_list));
     bm_box.append(&bm_search);
     bm_box.append(&bm_scroll);
-    stack.add_titled(&bm_box, Some("bookmarks"), "Favoritos");
-
-    // Aba Histórico
-    let hist_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    hist_box.set_margin_top(10);
-    hist_box.set_margin_bottom(10);
-    hist_box.set_margin_start(12);
-    hist_box.set_margin_end(12);
-    let hist_top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let hist_search = gtk::SearchEntry::builder()
-        .placeholder_text("Buscar histórico...")
-        .hexpand(true)
-        .build();
-    let clear_hist_btn = gtk::Button::with_label("Limpar");
-    hist_top.append(&hist_search);
-    hist_top.append(&clear_hist_btn);
-    let hist_scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
-    let hist_list = gtk::ListBox::new();
-    hist_list.add_css_class("boxed-list");
-    hist_scroll.set_child(Some(&hist_list));
-    hist_box.append(&hist_top);
-    hist_box.append(&hist_scroll);
-    stack.add_titled(&hist_box, Some("history"), "Histórico");
-
-    root.append(&stack);
-    win.set_content(Some(&root));
 
     let fill_bookmarks: Rc<dyn Fn(&str)> = {
         let state = state.clone();
         let bm_list = bm_list.clone();
         let open_url = open_url.clone();
-        let win_w = win.downgrade();
+        let on_done = on_open_done.clone();
         Rc::new(move |q: &str| {
             while let Some(c) = bm_list.first_child() {
                 bm_list.remove(&c);
@@ -993,11 +969,11 @@ pub fn show_library_dialog(
                     .build();
                 let url = item.url.clone();
                 let open_cb = open_url.clone();
-                let ww = win_w.clone();
+                let done_cb = on_done.clone();
                 row.connect_activated(move |_| {
                     open_cb(url.clone());
-                    if let Some(w) = ww.upgrade() {
-                        w.close();
+                    if let Some(d) = done_cb.as_ref() {
+                        d();
                     }
                 });
                 bm_list.append(&row);
@@ -1005,11 +981,54 @@ pub fn show_library_dialog(
         })
     };
 
+    fill_bookmarks("");
+    {
+        let f = fill_bookmarks.clone();
+        bm_search.connect_search_changed(move |e| f(&e.text()));
+    }
+    let refresh: Rc<dyn Fn()> = {
+        let f = fill_bookmarks.clone();
+        let s = bm_search.clone();
+        Rc::new(move || f(&s.text()))
+    };
+    (bm_box.upcast(), refresh)
+}
+
+/// Constrói o conteúdo da sub-aba **Histórico** (reutilizável na aba interna e em diálogos).
+pub fn build_history_content(
+    state: SharedState,
+    open_url: Rc<dyn Fn(String)>,
+    on_open_done: Option<Rc<dyn Fn()>>,
+) -> (gtk::Widget, Rc<dyn Fn()>) {
+    let hist_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    hist_box.set_margin_top(12);
+    hist_box.set_margin_bottom(12);
+    hist_box.set_margin_start(14);
+    hist_box.set_margin_end(14);
+
+    let hist_top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let hist_search = gtk::SearchEntry::builder()
+        .placeholder_text("Buscar histórico...")
+        .hexpand(true)
+        .build();
+    let clear_hist_btn = gtk::Button::with_label("Limpar histórico");
+    clear_hist_btn.add_css_class("destructive-action");
+    hist_top.append(&hist_search);
+    hist_top.append(&clear_hist_btn);
+
+    let hist_scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
+    let hist_list = gtk::ListBox::new();
+    hist_list.add_css_class("boxed-list");
+    hist_list.set_selection_mode(gtk::SelectionMode::None);
+    hist_scroll.set_child(Some(&hist_list));
+    hist_box.append(&hist_top);
+    hist_box.append(&hist_scroll);
+
     let fill_history: Rc<dyn Fn(&str)> = {
         let state = state.clone();
         let hist_list = hist_list.clone();
         let open_url = open_url.clone();
-        let win_w = win.downgrade();
+        let on_done = on_open_done.clone();
         Rc::new(move |q: &str| {
             while let Some(c) = hist_list.first_child() {
                 hist_list.remove(&c);
@@ -1020,7 +1039,11 @@ pub fn show_library_dialog(
                 return;
             }
             for item in items {
-                let title = if item.title.is_empty() { &item.url } else { &item.title };
+                let title = if item.title.is_empty() {
+                    &item.url
+                } else {
+                    &item.title
+                };
                 let row = adw::ActionRow::builder()
                     .title(title)
                     .subtitle(&format!("{} ({}x)", item.url, item.visit_count))
@@ -1028,11 +1051,11 @@ pub fn show_library_dialog(
                     .build();
                 let url = item.url.clone();
                 let open_cb = open_url.clone();
-                let ww = win_w.clone();
+                let done_cb = on_done.clone();
                 row.connect_activated(move |_| {
                     open_cb(url.clone());
-                    if let Some(w) = ww.upgrade() {
-                        w.close();
+                    if let Some(d) = done_cb.as_ref() {
+                        d();
                     }
                 });
                 hist_list.append(&row);
@@ -1040,13 +1063,7 @@ pub fn show_library_dialog(
         })
     };
 
-    fill_bookmarks("");
     fill_history("");
-
-    {
-        let f = fill_bookmarks.clone();
-        bm_search.connect_search_changed(move |e| f(&e.text()));
-    }
     {
         let f = fill_history.clone();
         hist_search.connect_search_changed(move |e| f(&e.text()));
@@ -1059,29 +1076,40 @@ pub fn show_library_dialog(
             f("");
         });
     }
-
-    win.present();
+    let refresh: Rc<dyn Fn()> = {
+        let f = fill_history.clone();
+        let s = hist_search.clone();
+        Rc::new(move || f(&s.text()))
+    };
+    (hist_box.upcast(), refresh)
 }
 
-/// Diálogo do gerenciador de downloads.
-pub fn show_downloads_dialog(parent: &adw::ApplicationWindow, state: SharedState) {
-    let win = make_dialog_window(parent, "Downloads", 520, 420);
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let header = adw::HeaderBar::new();
+/// Constrói o conteúdo da sub-aba **Downloads**.
+pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>) {
+    let dl_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    dl_box.set_margin_top(12);
+    dl_box.set_margin_bottom(12);
+    dl_box.set_margin_start(14);
+    dl_box.set_margin_end(14);
+
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let info = gtk::Label::builder()
+        .label("Arquivos baixados na pasta Downloads")
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["dim-label"])
+        .build();
     let clear_btn = gtk::Button::with_label("Limpar concluídos");
-    header.pack_end(&clear_btn);
-    root.append(&header);
+    top.append(&info);
+    top.append(&clear_btn);
+    dl_box.append(&top);
 
     let scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
-    list.set_margin_top(12);
-    list.set_margin_bottom(12);
-    list.set_margin_start(14);
-    list.set_margin_end(14);
+    list.set_selection_mode(gtk::SelectionMode::None);
     scroll.set_child(Some(&list));
-    root.append(&scroll);
-    win.set_content(Some(&root));
+    dl_box.append(&scroll);
 
     let fill: Rc<dyn Fn()> = {
         let state = state.clone();
@@ -1111,31 +1139,32 @@ pub fn show_downloads_dialog(parent: &adw::ApplicationWindow, state: SharedState
     };
 
     fill();
-    clear_btn.connect_clicked(move |_| {
-        let _ = state.borrow().storage.clear_completed_downloads();
-        fill();
-    });
-
-    win.present();
+    {
+        let state = state.clone();
+        let fill_c = fill.clone();
+        clear_btn.connect_clicked(move |_| {
+            let _ = state.borrow().storage.clear_completed_downloads();
+            fill_c();
+        });
+    }
+    (dl_box.upcast(), fill)
 }
 
-/// Diálogo de configurações do Klyro.
-pub fn show_settings_dialog(
-    parent: &adw::ApplicationWindow,
+/// Constrói o conteúdo da sub-aba **Configurações** (reutilizável na aba interna).
+pub fn build_settings_content(
     state: SharedState,
     apply_theme: Rc<dyn Fn(ThemeMode)>,
     apply_block_shorts: Rc<dyn Fn(bool)>,
-) {
-    let win = make_dialog_window(parent, "Configurações — Klyro", 540, 520);
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.append(&adw::HeaderBar::new());
-
-    let scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
+) -> gtk::Widget {
+    let scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
     let page = gtk::Box::new(gtk::Orientation::Vertical, 14);
     page.set_margin_top(14);
-    page.set_margin_bottom(14);
-    page.set_margin_start(16);
-    page.set_margin_end(16);
+    page.set_margin_bottom(24);
+    page.set_margin_start(14);
+    page.set_margin_end(14);
 
     let list = gtk::ListBox::new();
     list.add_css_class("boxed-list");
@@ -1242,8 +1271,6 @@ pub fn show_settings_dialog(
 
     page.append(&list);
     scroll.set_child(Some(&page));
-    root.append(&scroll);
-    win.set_content(Some(&root));
 
     {
         let state = state.clone();
@@ -1387,5 +1414,150 @@ pub fn show_settings_dialog(
         });
     }
 
+    scroll.upcast()
+}
+
+/// Constrói a aba interna completa (`klyro://settings`) com sub-abas:
+/// **Configurações**, **Histórico**, **Favoritos** e **Downloads**.
+pub fn build_settings_tab_view(
+    state: SharedState,
+    apply_theme: Rc<dyn Fn(ThemeMode)>,
+    apply_block_shorts: Rc<dyn Fn(bool)>,
+    open_url: Rc<dyn Fn(String)>,
+    on_subtab_changed: Rc<dyn Fn(&str)>,
+    ui_scale: f64,
+) -> SettingsTabView {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.add_css_class("klyro-internal-page");
+    root.set_hexpand(true);
+    root.set_vexpand(true);
+
+    let stack = adw::ViewStack::new();
+    stack.set_vexpand(true);
+    stack.set_hexpand(true);
+
+    let settings_w = build_settings_content(state.clone(), apply_theme, apply_block_shorts);
+    let (hist_w, refresh_hist) = build_history_content(state.clone(), open_url.clone(), None);
+    let (bm_w, refresh_bm) = build_bookmarks_content(state.clone(), open_url, None);
+    let (dl_w, refresh_dl) = build_downloads_content(state);
+
+    let p_settings = stack.add_titled(&settings_w, Some("settings"), "Configurações");
+    p_settings.set_icon_name(Some("configure-symbolic"));
+    let p_history = stack.add_titled(&hist_w, Some("history"), "Histórico");
+    p_history.set_icon_name(Some("view-history-symbolic"));
+    let p_bookmarks = stack.add_titled(&bm_w, Some("bookmarks"), "Favoritos");
+    p_bookmarks.set_icon_name(Some("user-bookmarks-symbolic"));
+    let p_downloads = stack.add_titled(&dl_w, Some("downloads"), "Downloads");
+    p_downloads.set_icon_name(Some("folder-download-symbolic"));
+
+    let topbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    topbar.add_css_class("klyro-internal-topbar");
+    topbar.set_halign(gtk::Align::Fill);
+
+    let switcher = adw::ViewSwitcher::builder()
+        .stack(&stack)
+        .policy(adw::ViewSwitcherPolicy::Wide)
+        .build();
+    switcher.set_halign(gtk::Align::Center);
+    switcher.set_hexpand(true);
+    topbar.append(&switcher);
+    root.append(&topbar);
+
+    let clamp = adw::Clamp::builder()
+        .maximum_size((820.0 * ui_scale).round() as i32)
+        .tightening_threshold((520.0 * ui_scale).round() as i32)
+        .unit(adw::LengthUnit::Px)
+        .build();
+    clamp.set_vexpand(true);
+    clamp.set_hexpand(true);
+    clamp.set_child(Some(&stack));
+    root.append(&clamp);
+
+    let refresh_all: Rc<dyn Fn()> = {
+        let rh = refresh_hist.clone();
+        let rb = refresh_bm.clone();
+        let rd = refresh_dl.clone();
+        Rc::new(move || {
+            rh();
+            rb();
+            rd();
+        })
+    };
+
+    {
+        let ra = refresh_all.clone();
+        let cb = on_subtab_changed.clone();
+        stack.connect_visible_child_name_notify(move |s| {
+            ra();
+            if let Some(name) = s.visible_child_name() {
+                cb(name.as_str());
+            }
+        });
+    }
+
+    SettingsTabView {
+        root: root.upcast(),
+        stack,
+        refresh_all,
+    }
+}
+
+/// Diálogo de Favoritos & Histórico.
+#[allow(dead_code)]
+pub fn show_library_dialog(
+    parent: &adw::ApplicationWindow,
+    state: SharedState,
+    open_url: Rc<dyn Fn(String)>,
+) {
+    let win = make_dialog_window(parent, "Favoritos e Histórico", 640, 520);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let header = adw::HeaderBar::new();
+    let stack = adw::ViewStack::new();
+    let switcher = adw::ViewSwitcher::builder().stack(&stack).build();
+    header.set_title_widget(Some(&switcher));
+    root.append(&header);
+
+    let close_cb: Rc<dyn Fn()> = {
+        let ww = win.downgrade();
+        Rc::new(move || {
+            if let Some(w) = ww.upgrade() {
+                w.close();
+            }
+        })
+    };
+    let (bm_w, _) = build_bookmarks_content(state.clone(), open_url.clone(), Some(close_cb.clone()));
+    let (hist_w, _) = build_history_content(state, open_url, Some(close_cb));
+    stack.add_titled(&bm_w, Some("bookmarks"), "Favoritos");
+    stack.add_titled(&hist_w, Some("history"), "Histórico");
+    root.append(&stack);
+    win.set_content(Some(&root));
+    win.present();
+}
+
+/// Diálogo do gerenciador de downloads.
+#[allow(dead_code)]
+pub fn show_downloads_dialog(parent: &adw::ApplicationWindow, state: SharedState) {
+    let win = make_dialog_window(parent, "Downloads", 520, 420);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&adw::HeaderBar::new());
+    let (dl_w, _) = build_downloads_content(state);
+    root.append(&dl_w);
+    win.set_content(Some(&root));
+    win.present();
+}
+
+/// Diálogo de configurações do Klyro (mantido como wrapper fino sobre `build_settings_content`).
+#[allow(dead_code)]
+pub fn show_settings_dialog(
+    parent: &adw::ApplicationWindow,
+    state: SharedState,
+    apply_theme: Rc<dyn Fn(ThemeMode)>,
+    apply_block_shorts: Rc<dyn Fn(bool)>,
+) {
+    let win = make_dialog_window(parent, "Configurações — Klyro", 540, 520);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&adw::HeaderBar::new());
+    root.append(&build_settings_content(state, apply_theme, apply_block_shorts));
+    win.set_content(Some(&root));
     win.present();
 }

@@ -280,6 +280,21 @@
     padding-top: 6px;
 }
 
+.klyro-pinned-newtab {
+    border-top: 1px solid alpha(@borders, 0.35);
+    padding-top: 4px;
+}
+
+.klyro-internal-page {
+    background-color: @view_bg_color;
+}
+
+.klyro-internal-topbar {
+    padding: 8px 16px;
+    background-color: @headerbar_bg_color;
+    border-bottom: 1px solid alpha(@borders, 0.55);
+}
+
 .klyro-viewport-placeholder {
     background-color: @view_bg_color;
 }
