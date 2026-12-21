@@ -1,0 +1,17 @@
+# Build artifacts & CEF runtime binaries
+/target/
+
+# Local caches / logs / temporary files
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
+
+# Never commit secrets or personal profile data
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.vault
+.env

@@ -1,0 +1,30 @@
+//! Núcleo do navegador Klyro.
+//!
+//! Centraliza configuração, resolução de URL/busca (Bing), gerenciamento e hibernação de abas,
+//! armazenamento SQLite (favoritos, histórico, downloads e sessão), bloqueador nativo `adblock-rust`,
+//! cofre de senhas criptografado integrado ao KWallet/Secret Service, importador do Firefox
+//! (CSV e perfil direto com `libnss3` + `places.sqlite`) e flags otimizadas para CEF/Chromium.
+
+pub mod adblock_engine;
+pub mod cef_flags;
+pub mod config;
+pub mod firefox_import;
+pub mod storage;
+pub mod tabs;
+pub mod url_bar;
+pub mod vault;
+
+pub use adblock_engine::{AdblockEngine, DEFAULT_FILTER_LISTS};
+pub use cef_flags::build_cef_switches;
+pub use config::{KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};
+pub use firefox_import::{
+    FirefoxImportSummary, FirefoxProfile, discover_firefox_profiles,
+    import_bookmarks_from_profile, import_history_from_profile, import_passwords_from_csv,
+    import_passwords_from_profile,
+};
+pub use storage::{
+    BookmarkEntry, DownloadEntry, DownloadStatus, HistoryEntry, SessionTab, Storage, UrlSuggestion,
+};
+pub use tabs::{TabEntry, TabId, TabManager};
+pub use url_bar::{extract_host, extract_origin, resolve_input};
+pub use vault::{PasswordEntry, PasswordVault, generate_password};

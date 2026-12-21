@@ -1,0 +1,233 @@
+/* Klyro — Layout híbrido estilo Firefox (barra de título + sidebar vertical retrátil) */
+
+.klyro-headerbar {
+    min-height: 40px;
+    padding: 0 6px;
+    background-color: @headerbar_bg_color;
+    border-bottom: 1px solid alpha(@borders, 0.55);
+}
+
+.klyro-headerbar windowcontrols > button {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    margin: 0 2px;
+}
+
+.klyro-sidebar {
+    background-color: @sidebar_bg_color;
+    border-right: 1px solid alpha(@borders, 0.55);
+    padding: 6px;
+}
+
+.klyro-sidebar.rail {
+    padding: 6px 4px;
+}
+
+.klyro-url-box {
+    min-height: 30px;
+    min-width: 220px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background-color: alpha(@card_bg_color, 0.92);
+    border: 1px solid alpha(@borders, 0.5);
+}
+
+.klyro-url-box.incognito {
+    border: 1px solid alpha(#a855f7, 0.78);
+    background-color: alpha(#3b0764, 0.42);
+}
+
+.klyro-url-entry {
+    min-height: 28px;
+    padding: 0 6px;
+    font-size: 13px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.klyro-url-entry:focus-within,
+.klyro-url-entry:focus {
+    outline: none;
+    box-shadow: none;
+}
+
+.klyro-nav-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 4px;
+    border-radius: 7px;
+}
+
+.klyro-new-tab-btn {
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+}
+
+.klyro-shield-btn {
+    min-width: 26px;
+    min-height: 24px;
+    padding: 0 4px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.klyro-shield-btn.active {
+    color: #34d399;
+}
+
+.klyro-shield-btn.paused {
+    color: #f59e0b;
+}
+
+.klyro-tab-row {
+    border-radius: 8px;
+    padding: 3px 5px;
+    margin: 1px 0;
+    transition: background-color 120ms ease;
+}
+
+.klyro-tab-row:hover {
+    background-color: alpha(@accent_color, 0.12);
+}
+
+.klyro-tab-row.active {
+    background-color: alpha(@accent_color, 0.22);
+}
+
+.klyro-tab-row.hibernated {
+    opacity: 0.6;
+}
+
+.klyro-tab-row.incognito.active {
+    background-color: alpha(#a855f7, 0.26);
+}
+
+.klyro-rail-tab {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.klyro-rail-tab.active {
+    background-color: alpha(@accent_color, 0.28);
+    border: 1px solid alpha(@accent_color, 0.55);
+}
+
+.klyro-rail-tab.incognito.active {
+    background-color: alpha(#a855f7, 0.30);
+    border: 1px solid alpha(#a855f7, 0.65);
+}
+
+.klyro-rail-tab.hibernated {
+    opacity: 0.55;
+}
+
+.klyro-tab-title {
+    font-size: 12.5px;
+}
+
+.klyro-tab-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    min-width: 18px;
+    opacity: 0.85;
+}
+
+.klyro-section-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    opacity: 0.52;
+    padding: 4px 6px 2px 6px;
+}
+
+.klyro-bottom-bar {
+    border-top: 1px solid alpha(@borders, 0.45);
+    padding-top: 6px;
+}
+
+.klyro-viewport-placeholder {
+    background-color: @view_bg_color;
+}
+
+.klyro-status-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: alpha(#34d399, 0.16);
+    color: #34d399;
+}
+
+/* Menu de contexto das abas (estilo Firefox) */
+.klyro-ctx-menu > contents {
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid alpha(@borders, 0.8);
+    background-color: @popover_bg_color;
+}
+
+.klyro-ctx-item {
+    min-height: 28px;
+    padding: 2px 10px;
+    border-radius: 7px;
+    font-size: 12.5px;
+}
+
+.klyro-ctx-item:hover {
+    background-color: alpha(@accent_color, 0.18);
+}
+
+.klyro-ctx-item.danger:hover {
+    background-color: alpha(#ef4444, 0.22);
+    color: #fca5a5;
+}
+
+.klyro-ctx-sep {
+    margin: 4px 6px;
+    opacity: 0.45;
+}
+
+/* Popup de preenchimento automático da barra de endereço */
+.klyro-autocomplete > contents {
+    padding: 4px;
+    border-radius: 12px;
+    border: 1px solid alpha(@borders, 0.8);
+    background-color: @popover_bg_color;
+}
+
+.klyro-suggest-row {
+    min-height: 36px;
+    padding: 4px 10px;
+    border-radius: 8px;
+}
+
+.klyro-suggest-row:hover,
+.klyro-suggest-row.selected {
+    background-color: alpha(@accent_color, 0.20);
+}
+
+.klyro-suggest-title {
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.klyro-suggest-url {
+    font-size: 11px;
+    opacity: 0.65;
+}
+
+.klyro-favicon {
+    min-width: 18px;
+    min-height: 18px;
+    border-radius: 4px;
+}

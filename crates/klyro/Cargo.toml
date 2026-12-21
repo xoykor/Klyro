@@ -1,0 +1,22 @@
+[package]
+name = "klyro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Klyro — Navegador nativo ultra-otimizado em Rust + CEF (Chromium) com abas verticais, adblock nativo, cofre KWallet e importador do Firefox."
+
+[features]
+default = []
+cef-backend = ["dep:cef"]
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+anyhow = "1"
+cef = { version = "158.1", optional = true }
+chrono = "0.4"
+gdk4-x11 = "0.11"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+klyro-core = { path = "../klyro-core" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = "3"

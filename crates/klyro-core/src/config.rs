@@ -1,0 +1,203 @@
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+/// Tema visual da interface nativa do Klyro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Escuro",
+            Self::Light => "Claro",
+            Self::System => "Seguir sistema",
+        }
+    }
+}
+
+/// Mecanismo de busca padrão na barra de endereço.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchEngine {
+    #[default]
+    Bing,
+    Google,
+    DuckDuckGo,
+    Brave,
+}
+
+impl SearchEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bing => "Bing",
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Brave => "Brave Search",
+        }
+    }
+
+    pub fn search_url(self, encoded_query: &str) -> String {
+        match self {
+            Self::Bing => format!("https://www.bing.com/search?q={encoded_query}"),
+            Self::Google => format!("https://www.google.com/search?q={encoded_query}"),
+            Self::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded_query}"),
+            Self::Brave => format!("https://search.brave.com/search?q={encoded_query}"),
+        }
+    }
+}
+
+/// Configurações persistidas em `~/.config/klyro/config.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KlyroConfig {
+    pub theme: ThemeMode,
+    pub search_engine: SearchEngine,
+    pub home_url: String,
+    pub restore_session: bool,
+    pub sidebar_collapsed: bool,
+    pub sidebar_width: i32,
+
+    /// Bloqueador nativo `adblock-rust` antes do V8 compilar scripts.
+    pub adblock_enabled: bool,
+    pub adblock_allowlist: BTreeSet<String>,
+
+    /// Hibernação automática de abas inativas (padrão: 10 minutos).
+    pub hibernation_enabled: bool,
+    pub hibernation_minutes: u64,
+
+    /// Otimizações de hardware / GPU / rede.
+    pub hardware_video_decode: bool,
+    pub gpu_rasterization: bool,
+    pub enable_quic: bool,
+    pub low_ram_mode: bool,
+
+    /// Limpeza automática da área de transferência após copiar senha (segundos).
+    pub clipboard_clear_seconds: u64,
+    pub download_dir: Option<PathBuf>,
+}
+
+impl Default for KlyroConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            search_engine: SearchEngine::Bing,
+            home_url: "https://www.bing.com".to_string(),
+            restore_session: true,
+            sidebar_collapsed: false,
+            sidebar_width: 248,
+            adblock_enabled: true,
+            adblock_allowlist: BTreeSet::new(),
+            hibernation_enabled: true,
+            hibernation_minutes: 10,
+            hardware_video_decode: true,
+            gpu_rasterization: true,
+            enable_quic: true,
+            low_ram_mode: true,
+            clipboard_clear_seconds: 30,
+            download_dir: None,
+        }
+    }
+}
+
+impl KlyroConfig {
+    pub fn load(paths: &KlyroPaths) -> Result<Self> {
+        if !paths.config_file.exists() {
+            let cfg = Self::default();
+            cfg.save(paths)?;
+            return Ok(cfg);
+        }
+        let raw = fs::read_to_string(&paths.config_file)
+            .with_context(|| format!("Falha ao ler {}", paths.config_file.display()))?;
+        let cfg: Self = toml::from_str(&raw).unwrap_or_else(|err| {
+            tracing::warn!("Configuração inválida ({err}), restaurando padrões.");
+            Self::default()
+        });
+        Ok(cfg)
+    }
+
+    pub fn save(&self, paths: &KlyroPaths) -> Result<()> {
+        if let Some(parent) = paths.config_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = toml::to_string_pretty(self).context("Falha ao serializar config.toml")?;
+        fs::write(&paths.config_file, content)
+            .with_context(|| format!("Falha ao gravar {}", paths.config_file.display()))?;
+        Ok(())
+    }
+
+    pub fn resolved_download_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.download_dir {
+            return dir.clone();
+        }
+        if let Some(user_dirs) = directories::UserDirs::new()
+            && let Some(dl) = user_dirs.download_dir()
+        {
+            return dl.to_path_buf();
+        }
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+}
+
+/// Diretórios XDG do Klyro no Linux.
+#[derive(Debug, Clone)]
+pub struct KlyroPaths {
+    pub config_dir: PathBuf,
+    pub config_file: PathBuf,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub db_file: PathBuf,
+    pub vault_file: PathBuf,
+    pub adblock_dir: PathBuf,
+    pub cef_profile_dir: PathBuf,
+    pub cef_cache_dir: PathBuf,
+}
+
+impl KlyroPaths {
+    pub fn discover() -> Result<Self> {
+        let proj = ProjectDirs::from("br", "klyro", "klyro")
+            .context("Não foi possível determinar os diretórios XDG do usuário")?;
+        let config_dir = proj.config_dir().to_path_buf();
+        let data_dir = proj.data_local_dir().to_path_buf();
+        let cache_dir = proj.cache_dir().to_path_buf();
+        let paths = Self {
+            config_file: config_dir.join("config.toml"),
+            db_file: data_dir.join("klyro.sqlite3"),
+            vault_file: data_dir.join("vault.bin"),
+            adblock_dir: data_dir.join("adblock"),
+            cef_profile_dir: data_dir.join("cef-profile"),
+            cef_cache_dir: cache_dir.join("cef-cache"),
+            config_dir,
+            data_dir,
+            cache_dir,
+        };
+        paths.ensure_dirs()?;
+        Ok(paths)
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        for dir in [
+            &self.config_dir,
+            &self.data_dir,
+            &self.cache_dir,
+            &self.adblock_dir,
+            &self.cef_profile_dir,
+            &self.cef_cache_dir,
+        ] {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("Falha ao criar diretório {}", dir.display()))?;
+        }
+        Ok(())
+    }
+}

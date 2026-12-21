@@ -1,0 +1,991 @@
+use klyro_core::{AdblockEngine, KlyroConfig, KlyroPaths, TabId, build_cef_switches};
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+/// Eventos emitidos pelo motor CEF (Chromium) para a interface nativa GTK4.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum BrowserEvent {
+    TitleChanged { tab_id: TabId, title: String },
+    UrlChanged { tab_id: TabId, url: String },
+    FaviconChanged { tab_id: TabId, icon_url: String },
+    LoadingChanged { tab_id: TabId, is_loading: bool, can_back: bool, can_forward: bool },
+    BlockedCountChanged { tab_id: TabId, count: u64 },
+    NewTabRequested { url: String },
+    DownloadStarted { download_key: u32, url: String, suggested_name: String, total_bytes: i64 },
+    DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
+    CredentialsSubmitted { origin: String, username: String, password: String },
+}
+
+/// Estado resumido do motor de renderização para exibição na UI.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct EngineStatus {
+    pub cef_active: bool,
+    pub cef_dir_present: bool,
+    pub cef_dir_path: String,
+    pub switches_summary: Vec<String>,
+}
+
+/// Geometria do viewport de conteúdo em pixels relativos à janela principal.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Default for ViewportRect {
+    fn default() -> Self {
+        Self {
+            x: 260,
+            y: 0,
+            width: 1100,
+            height: 840,
+        }
+    }
+}
+
+#[cfg(feature = "cef-backend")]
+mod backend {
+    use super::*;
+    use crate::platform::x11;
+    use cef::args::Args;
+    use cef::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    wrap_app! {
+        pub struct KlyroCefApp {
+            switches: Arc<Vec<(String, Option<String>)>>,
+        }
+
+        impl App {
+            fn on_before_command_line_processing(
+                &self,
+                _process_type: Option<&CefString>,
+                command_line: Option<&mut CommandLine>,
+            ) {
+                let Some(cmd) = command_line else { return };
+                for (key, val) in self.switches.iter() {
+                    let k = CefString::from(key.as_str());
+                    match val {
+                        Some(v) => {
+                            let vs = CefString::from(v.as_str());
+                            cmd.append_switch_with_value(Some(&k), Some(&vs));
+                        }
+                        None => cmd.append_switch(Some(&k)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub struct CefRuntime {
+        pub args: Args,
+        pub app: App,
+    }
+
+    fn resolve_cef_runtime_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+            && dir.join("libcef.so").is_file()
+        {
+            return dir.to_path_buf();
+        }
+        if let Ok(cef_path) = std::env::var("CEF_PATH") {
+            let p = PathBuf::from(&cef_path);
+            if p.join("libcef.so").is_file() {
+                return p;
+            }
+        }
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/cef"))
+            .unwrap_or_else(|| PathBuf::from("/opt/cef"))
+    }
+
+    /// Executa subprocessos do Chromium (renderer/gpu/utility/zygote).
+    /// Se retornar `Some(exit_code)`, o processo atual deve encerrar imediatamente com esse código.
+    pub fn execute_subprocess_or_prepare(config: &KlyroConfig) -> Result<Option<i32>, String> {
+        // CEF 135+ exige negociar a versão da API antes de qualquer chamada CToCpp/execute_process.
+        let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+        let switches = Arc::new(build_cef_switches(config));
+        let args = Args::new();
+        let mut app = KlyroCefApp::new(switches);
+        let code = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
+        if code >= 0 {
+            return Ok(Some(code));
+        }
+        Ok(None)
+    }
+
+    /// Inicializa o processo principal do CEF (Chromium).
+    pub fn initialize_cef(config: &KlyroConfig, paths: &KlyroPaths) -> Result<CefRuntime, String> {
+        let switches = Arc::new(build_cef_switches(config));
+        let args = Args::new();
+        let mut app = KlyroCefApp::new(switches);
+
+        let runtime_dir = resolve_cef_runtime_dir();
+        let locales_dir = runtime_dir.join("locales");
+        let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("klyro"));
+        let no_sandbox = i32::from(std::env::var("KLYRO_NO_SANDBOX").as_deref() == Ok("1"));
+
+        let settings = Settings {
+            size: std::mem::size_of::<Settings>(),
+            no_sandbox,
+            browser_subprocess_path: CefString::from(exe_path.to_string_lossy().as_ref()),
+            multi_threaded_message_loop: 0,
+            external_message_pump: 1,
+            windowless_rendering_enabled: 0,
+            root_cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
+            cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
+            persist_session_cookies: 1,
+            locale: CefString::from("pt-BR"),
+            accept_language_list: CefString::from("pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7"),
+            resources_dir_path: CefString::from(runtime_dir.to_string_lossy().as_ref()),
+            locales_dir_path: CefString::from(locales_dir.to_string_lossy().as_ref()),
+            log_severity: LogSeverity::WARNING,
+            background_color: 0xFF18_181B,
+            ..Default::default()
+        };
+
+        let ok = initialize(
+            Some(args.as_main_args()),
+            Some(&settings),
+            Some(&mut app),
+            std::ptr::null_mut(),
+        );
+        if ok != 1 {
+            return Err("Falha ao inicializar CEF (Chromium). Verifique libcef.so e recursos em ~/.local/share/cef.".into());
+        }
+
+        Ok(CefRuntime { args, app })
+    }
+
+    pub fn shutdown_cef() {
+        shutdown();
+    }
+
+    fn resource_type_str(rt: ResourceType) -> &'static str {
+        if rt == ResourceType::MAIN_FRAME {
+            "document"
+        } else if rt == ResourceType::SUB_FRAME {
+            "subdocument"
+        } else if rt == ResourceType::STYLESHEET {
+            "stylesheet"
+        } else if rt == ResourceType::SCRIPT {
+            "script"
+        } else if rt == ResourceType::IMAGE {
+            "image"
+        } else if rt == ResourceType::FONT_RESOURCE {
+            "font"
+        } else if rt == ResourceType::MEDIA {
+            "media"
+        } else if rt == ResourceType::XHR {
+            "xmlhttprequest"
+        } else if rt == ResourceType::PING {
+            "ping"
+        } else {
+            "other"
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone)]
+    struct TabShared {
+        tab_id: TabId,
+        blocked: Arc<AtomicU64>,
+        adblock: AdblockEngine,
+        tx: Sender<BrowserEvent>,
+        browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
+        host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        active_tab: Arc<Mutex<Option<TabId>>>,
+        viewport: Arc<Mutex<ViewportRect>>,
+        download_dir: PathBuf,
+    }
+
+    wrap_life_span_handler! {
+        struct KlyroLifeSpan {
+            shared: TabShared,
+        }
+
+        impl LifeSpanHandler {
+            fn on_after_created(&self, browser: Option<&mut Browser>) {
+                let Some(browser) = browser else { return };
+                let cloned = browser.clone();
+                if let Ok(mut map) = self.shared.browsers.lock() {
+                    map.insert(self.shared.tab_id, cloned.clone());
+                }
+                if let Some(host) = cloned.host() {
+                    let xid = host.window_handle();
+                    let display = get_xdisplay().cast();
+                    let is_active = self
+                        .shared
+                        .active_tab
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        == Some(self.shared.tab_id);
+                    if let Ok(rect) = self.shared.viewport.lock() {
+                        let dpy_ptr = display as usize;
+                        tracing::info!(
+                            "CEF on_after_created tab={} cef_xid=0x{xid:x} dpy=0x{dpy_ptr:x} rect=({}, {}, {}x{}) active={is_active}",
+                            self.shared.tab_id,
+                            rect.x,
+                            rect.y,
+                            rect.width,
+                            rect.height,
+                        );
+                        if let Some(&host_win) = self
+                            .shared
+                            .host_windows
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&self.shared.tab_id).copied())
+                            .as_ref()
+                        {
+                            x11::move_resize_window(display, host_win, rect.x, rect.y, rect.width, rect.height);
+                            x11::set_window_visible(display, host_win, is_active);
+                        }
+                        x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
+                    }
+                    x11::set_window_visible(display, xid, is_active);
+                    host.was_hidden(i32::from(!is_active));
+                }
+            }
+
+            fn on_before_close(&self, _browser: Option<&mut Browser>) {
+                if let Ok(mut map) = self.shared.browsers.lock() {
+                    map.remove(&self.shared.tab_id);
+                }
+            }
+
+            fn on_before_popup(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                _popup_id: ::std::os::raw::c_int,
+                target_url: Option<&CefString>,
+                _target_frame_name: Option<&CefString>,
+                _target_disposition: WindowOpenDisposition,
+                _user_gesture: ::std::os::raw::c_int,
+                _popup_features: Option<&PopupFeatures>,
+                _window_info: Option<&mut WindowInfo>,
+                _client: Option<&mut Option<Client>>,
+                _settings: Option<&mut BrowserSettings>,
+                _extra_info: Option<&mut Option<DictionaryValue>>,
+                _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+            ) -> ::std::os::raw::c_int {
+                if let Some(url) = target_url {
+                    let url_str = url.to_string();
+                    if !url_str.is_empty() {
+                        let _ = self.shared.tx.send(BrowserEvent::NewTabRequested { url: url_str });
+                        return 1; // Abre como nova aba vertical em vez de janela popup solta
+                    }
+                }
+                0
+            }
+        }
+    }
+
+    wrap_display_handler! {
+        struct KlyroDisplay {
+            shared: TabShared,
+        }
+
+        impl DisplayHandler {
+            fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+                if let Some(t) = title {
+                    let _ = self.shared.tx.send(BrowserEvent::TitleChanged {
+                        tab_id: self.shared.tab_id,
+                        title: t.to_string(),
+                    });
+                }
+            }
+
+            fn on_address_change(
+                &self,
+                _browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                url: Option<&CefString>,
+            ) {
+                if let Some(f) = frame
+                    && f.is_main() == 0
+                {
+                    return;
+                }
+                if let Some(u) = url {
+                    let _ = self.shared.tx.send(BrowserEvent::UrlChanged {
+                        tab_id: self.shared.tab_id,
+                        url: u.to_string(),
+                    });
+                }
+            }
+
+            fn on_favicon_urlchange(
+                &self,
+                _browser: Option<&mut Browser>,
+                icon_urls: Option<&mut CefStringList>,
+            ) {
+                let Some(list) = icon_urls else { return };
+                let raw: *mut sys::_cef_string_list_t = list.into();
+                if raw.is_null() {
+                    return;
+                }
+                unsafe {
+                    let count = sys::cef_string_list_size(raw);
+                    if count > 0 {
+                        let mut val: sys::cef_string_t = std::mem::zeroed();
+                        if sys::cef_string_list_value(raw, 0, &mut val) > 0 {
+                            let url = CefString::from(val).to_string();
+                            if !url.is_empty() {
+                                let _ = self.shared.tx.send(BrowserEvent::FaviconChanged {
+                                    tab_id: self.shared.tab_id,
+                                    icon_url: url,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    wrap_load_handler! {
+        struct KlyroLoad {
+            shared: TabShared,
+        }
+
+        impl LoadHandler {
+            fn on_loading_state_change(
+                &self,
+                _browser: Option<&mut Browser>,
+                is_loading: ::std::os::raw::c_int,
+                can_go_back: ::std::os::raw::c_int,
+                can_go_forward: ::std::os::raw::c_int,
+            ) {
+                let _ = self.shared.tx.send(BrowserEvent::LoadingChanged {
+                    tab_id: self.shared.tab_id,
+                    is_loading: is_loading != 0,
+                    can_back: can_go_back != 0,
+                    can_forward: can_go_forward != 0,
+                });
+            }
+
+            fn on_load_start(
+                &self,
+                _browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                _transition_type: TransitionType,
+            ) {
+                inject_cosmetic_css(&self.shared.adblock, frame);
+            }
+
+            fn on_load_end(
+                &self,
+                _browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                _http_status_code: ::std::os::raw::c_int,
+            ) {
+                inject_cosmetic_css(&self.shared.adblock, frame);
+            }
+        }
+    }
+
+    fn inject_cosmetic_css(adblock: &AdblockEngine, frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        let url = CefString::from(&frame.url()).to_string();
+        if let Some(js) = adblock.cosmetic_js_for_url(&url) {
+            let code = CefString::from(js.as_str());
+            let script_url = CefString::from("klyro://cosmetic-filter");
+            frame.execute_java_script(Some(&code), Some(&script_url), 0);
+        }
+    }
+
+    wrap_resource_request_handler! {
+        struct KlyroResourceRequest {
+            shared: TabShared,
+        }
+
+        impl ResourceRequestHandler {
+            fn on_before_resource_load(
+                &self,
+                browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                request: Option<&mut Request>,
+                _callback: Option<&mut Callback>,
+            ) -> ReturnValue {
+                let Some(req) = request else {
+                    return ReturnValue::CONTINUE;
+                };
+                let req_url = CefString::from(&req.url()).to_string();
+                let mut source_url = browser
+                    .and_then(|b| b.main_frame())
+                    .map(|f| CefString::from(&f.url()).to_string())
+                    .unwrap_or_default();
+                if source_url.is_empty() {
+                    source_url = CefString::from(&req.referrer_url()).to_string();
+                }
+                let rtype = resource_type_str(req.resource_type());
+
+                if self.shared.adblock.should_block(&req_url, &source_url, rtype) {
+                    let count = self.shared.blocked.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = self.shared.tx.send(BrowserEvent::BlockedCountChanged {
+                        tab_id: self.shared.tab_id,
+                        count,
+                    });
+                    return ReturnValue::CANCEL;
+                }
+                ReturnValue::CONTINUE
+            }
+        }
+    }
+
+    wrap_request_handler! {
+        struct KlyroRequest {
+            shared: TabShared,
+        }
+
+        impl RequestHandler {
+            fn resource_request_handler(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                _request: Option<&mut Request>,
+                _is_navigation: ::std::os::raw::c_int,
+                _is_download: ::std::os::raw::c_int,
+                _request_initiator: Option<&CefString>,
+                _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+            ) -> Option<ResourceRequestHandler> {
+                Some(KlyroResourceRequest::new(self.shared.clone()))
+            }
+        }
+    }
+
+    wrap_download_handler! {
+        struct KlyroDownload {
+            shared: TabShared,
+        }
+
+        impl DownloadHandler {
+            fn can_download(
+                &self,
+                _browser: Option<&mut Browser>,
+                _url: Option<&CefString>,
+                _request_method: Option<&CefString>,
+            ) -> ::std::os::raw::c_int {
+                1
+            }
+
+            fn on_before_download(
+                &self,
+                _browser: Option<&mut Browser>,
+                download_item: Option<&mut DownloadItem>,
+                suggested_name: Option<&CefString>,
+                callback: Option<&mut BeforeDownloadCallback>,
+            ) -> ::std::os::raw::c_int {
+                let Some(item) = download_item else { return 0 };
+                let name = suggested_name
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "download".to_string());
+                let full_path = self.shared.download_dir.join(&name);
+                let url = CefString::from(&item.url()).to_string();
+
+                let _ = self.shared.tx.send(BrowserEvent::DownloadStarted {
+                    download_key: item.id(),
+                    url,
+                    suggested_name: name,
+                    total_bytes: item.total_bytes(),
+                });
+
+                if let Some(cb) = callback {
+                    let path_str = CefString::from(full_path.to_string_lossy().as_ref());
+                    cb.cont(Some(&path_str), 0);
+                }
+                1
+            }
+
+            fn on_download_updated(
+                &self,
+                _browser: Option<&mut Browser>,
+                download_item: Option<&mut DownloadItem>,
+                _callback: Option<&mut DownloadItemCallback>,
+            ) {
+                let Some(item) = download_item else { return };
+                let _ = self.shared.tx.send(BrowserEvent::DownloadUpdated {
+                    download_key: item.id(),
+                    received_bytes: item.received_bytes(),
+                    total_bytes: item.total_bytes(),
+                    completed: item.is_complete() != 0,
+                    cancelled: item.is_canceled() != 0,
+                });
+            }
+        }
+    }
+
+    wrap_client! {
+        struct KlyroClient {
+            life_span: LifeSpanHandler,
+            display: DisplayHandler,
+            load: LoadHandler,
+            request: RequestHandler,
+            download: DownloadHandler,
+        }
+
+        impl Client {
+            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+                Some(self.life_span.clone())
+            }
+            fn display_handler(&self) -> Option<DisplayHandler> {
+                Some(self.display.clone())
+            }
+            fn load_handler(&self) -> Option<LoadHandler> {
+                Some(self.load.clone())
+            }
+            fn request_handler(&self) -> Option<RequestHandler> {
+                Some(self.request.clone())
+            }
+            fn download_handler(&self) -> Option<DownloadHandler> {
+                Some(self.download.clone())
+            }
+        }
+    }
+
+    pub struct RealCefState {
+        pub browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
+        pub host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        pub active_tab: Arc<Mutex<Option<TabId>>>,
+        pub viewport: Arc<Mutex<ViewportRect>>,
+        pub download_dir: PathBuf,
+        pub incognito_ctx: Option<RequestContext>,
+    }
+
+    impl RealCefState {
+        pub fn new(config: &KlyroConfig) -> Self {
+            let incog_settings = RequestContextSettings {
+                size: std::mem::size_of::<RequestContextSettings>(),
+                cache_path: CefString::default(), // Efêmero em memória — nada gravado em disco
+                persist_session_cookies: 0,
+                ..Default::default()
+            };
+            let incognito_ctx = request_context_create_context(Some(&incog_settings), None);
+
+            Self {
+                browsers: Arc::new(Mutex::new(HashMap::new())),
+                host_windows: Arc::new(Mutex::new(HashMap::new())),
+                active_tab: Arc::new(Mutex::new(None)),
+                viewport: Arc::new(Mutex::new(ViewportRect::default())),
+                download_dir: config.resolved_download_dir(),
+                incognito_ctx,
+            }
+        }
+
+        pub fn create_browser(
+            &self,
+            tab_id: TabId,
+            url: &str,
+            incognito: bool,
+            parent_xid: u64,
+            adblock: AdblockEngine,
+            tx: Sender<BrowserEvent>,
+        ) {
+            let rect = *self.viewport.lock().unwrap();
+            let display = get_xdisplay().cast();
+            // Container filho de 24 bits dentro da janela GTK4 de 32 bits (resolve BadMatch/visual mismatch no X11).
+            let host_xid = x11::create_host_window_24bit(
+                display,
+                parent_xid,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+            );
+            if host_xid != 0 {
+                self.host_windows.lock().unwrap().insert(tab_id, host_xid);
+            }
+            let effective_parent = if host_xid != 0 { host_xid } else { parent_xid };
+            let cef_rect = Rect {
+                x: 0,
+                y: 0,
+                width: rect.width.max(100),
+                height: rect.height.max(100),
+            };
+            let mut window_info = WindowInfo::default().set_as_child(effective_parent, &cef_rect);
+            // Alloy é obrigatório (e muito mais leve em RAM) para embutir em janela filha X11/GTK4.
+            window_info.runtime_style = RuntimeStyle::ALLOY;
+            let browser_settings = BrowserSettings {
+                size: std::mem::size_of::<BrowserSettings>(),
+                background_color: 0xFF18_181B,
+                ..Default::default()
+            };
+
+            let shared = TabShared {
+                tab_id,
+                blocked: Arc::new(AtomicU64::new(0)),
+                adblock,
+                tx,
+                browsers: Arc::clone(&self.browsers),
+                host_windows: Arc::clone(&self.host_windows),
+                active_tab: Arc::clone(&self.active_tab),
+                viewport: Arc::clone(&self.viewport),
+                download_dir: self.download_dir.clone(),
+            };
+
+            let mut client = KlyroClient::new(
+                KlyroLifeSpan::new(shared.clone()),
+                KlyroDisplay::new(shared.clone()),
+                KlyroLoad::new(shared.clone()),
+                KlyroRequest::new(shared.clone()),
+                KlyroDownload::new(shared),
+            );
+            let url_cef = CefString::from(url);
+            let mut ctx = if incognito {
+                self.incognito_ctx.clone()
+            } else {
+                request_context_get_global_context()
+            };
+
+            tracing::info!(
+                "CEF create_browser tab={tab_id} url={url} gtk_xid=0x{parent_xid:x} host24_xid=0x{host_xid:x} rect=({}, {}, {}x{}) incog={incognito}",
+                rect.x, rect.y, rect.width, rect.height
+            );
+            let created = browser_host_create_browser(
+                Some(&window_info),
+                Some(&mut client),
+                Some(&url_cef),
+                Some(&browser_settings),
+                None,
+                ctx.as_mut(),
+            );
+            tracing::info!("CEF browser_host_create_browser returned {created}");
+        }
+
+        pub fn sync_visibility(&self, active: Option<TabId>) {
+            *self.active_tab.lock().unwrap() = active;
+            let display = get_xdisplay().cast();
+            let rect = *self.viewport.lock().unwrap();
+            let hosts = self.host_windows.lock().unwrap().clone();
+            if let Ok(map) = self.browsers.lock() {
+                for (&id, browser) in map.iter() {
+                    if let Some(host) = browser.host() {
+                        let xid = host.window_handle();
+                        let show = active == Some(id);
+                        if let Some(&host_win) = hosts.get(&id) {
+                            if show {
+                                x11::move_resize_window(display, host_win, rect.x, rect.y, rect.width, rect.height);
+                            }
+                            x11::set_window_visible(display, host_win, show);
+                        }
+                        if show {
+                            x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
+                        }
+                        x11::set_window_visible(display, xid, show);
+                        host.was_hidden(i32::from(!show));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cef-backend")]
+pub use backend::{execute_subprocess_or_prepare, initialize_cef, shutdown_cef};
+
+/// Interface unificada entre a UI GTK4 e o motor CEF (Chromium).
+pub struct CefHost {
+    pub status: EngineStatus,
+    adblock: AdblockEngine,
+    event_tx: Sender<BrowserEvent>,
+    event_rx: Receiver<BrowserEvent>,
+    #[cfg(feature = "cef-backend")]
+    real: backend::RealCefState,
+    #[cfg(not(feature = "cef-backend"))]
+    active_handles: HashMap<TabId, bool>,
+}
+
+/// Processa eventos pendentes do CEF sem manter borrow no `CefHost` (evita reentrância com GTK4).
+pub fn pump_cef_work() {
+    #[cfg(feature = "cef-backend")]
+    cef::do_message_loop_work();
+}
+
+impl CefHost {
+    pub fn new(config: &KlyroConfig, _paths: &KlyroPaths, adblock: AdblockEngine) -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
+        let cef_dir = std::env::var("CEF_PATH")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(".local/share/cef"))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("/opt/cef"));
+        let exe_has_cef = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("libcef.so").is_file()))
+            .unwrap_or(false);
+        let cef_dir_present = exe_has_cef || cef_dir.join("libcef.so").is_file();
+        let switches = build_cef_switches(config)
+            .into_iter()
+            .map(|(k, v)| match v {
+                Some(val) => format!("--{k}={val}"),
+                None => format!("--{k}"),
+            })
+            .collect();
+
+        Self {
+            status: EngineStatus {
+                cef_active: cfg!(feature = "cef-backend"),
+                cef_dir_present,
+                cef_dir_path: cef_dir.display().to_string(),
+                switches_summary: switches,
+            },
+            adblock,
+            event_tx,
+            event_rx,
+            #[cfg(feature = "cef-backend")]
+            real: backend::RealCefState::new(config),
+            #[cfg(not(feature = "cef-backend"))]
+            active_handles: HashMap::new(),
+        }
+    }
+
+    pub fn poll_events(&self) -> Vec<BrowserEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    pub fn ensure_browser(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        incognito: bool,
+        parent_xid: Option<u64>,
+    ) {
+        #[cfg(feature = "cef-backend")]
+        {
+            let already_exists = self
+                .real
+                .browsers
+                .lock()
+                .map(|m| m.contains_key(&tab_id))
+                .unwrap_or(false);
+            if !already_exists && let Some(xid) = parent_xid {
+                self.real.create_browser(
+                    tab_id,
+                    url,
+                    incognito,
+                    xid,
+                    self.adblock.clone(),
+                    self.event_tx.clone(),
+                );
+            }
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            let _ = (url, incognito, parent_xid, &self.adblock, &self.event_tx);
+            self.active_handles.entry(tab_id).or_insert(true);
+        }
+    }
+
+    pub fn navigate(&mut self, tab_id: TabId, url: &str) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplFrame};
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+                && let Some(frame) = browser.main_frame()
+            {
+                let cef_url = cef::CefString::from(url);
+                frame.load_url(Some(&cef_url));
+            }
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            let _ = url;
+            self.active_handles.entry(tab_id).or_insert(true);
+        }
+    }
+
+    pub fn go_back(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::ImplBrowser;
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+                && browser.can_go_back() != 0
+            {
+                browser.go_back();
+            }
+        }
+        let _ = tab_id;
+    }
+
+    pub fn go_forward(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::ImplBrowser;
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+                && browser.can_go_forward() != 0
+            {
+                browser.go_forward();
+            }
+        }
+        let _ = tab_id;
+    }
+
+    pub fn reload(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::ImplBrowser;
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+            {
+                browser.reload();
+            }
+        }
+        let _ = tab_id;
+    }
+
+    pub fn set_audio_muted(&self, tab_id: TabId, muted: bool) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+                && let Some(host) = browser.host()
+            {
+                host.set_audio_muted(i32::from(muted));
+            }
+        }
+        let _ = (tab_id, muted);
+    }
+
+    pub fn open_devtools(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+                && let Some(host) = browser.host()
+            {
+                let win_info = cef::WindowInfo::default();
+                let settings = cef::BrowserSettings::default();
+                host.show_dev_tools(Some(&win_info), None, Some(&settings), None);
+            }
+        }
+        let _ = tab_id;
+    }
+
+    /// Libera completamente o processo renderer da aba hibernada.
+    pub fn hibernate_tab(&mut self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let removed = self.real.browsers.lock().ok().and_then(|mut m| m.remove(&tab_id));
+            if let Some(browser) = removed
+                && let Some(host) = browser.host()
+            {
+                host.close_browser(1);
+            }
+            if let Some(host_win) = self.real.host_windows.lock().ok().and_then(|mut m| m.remove(&tab_id)) {
+                crate::platform::x11::destroy_window(cef::get_xdisplay().cast(), host_win);
+            }
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            self.active_handles.remove(&tab_id);
+        }
+        tracing::info!("Aba {tab_id} hibernada (renderer liberado para economizar RAM e CPU).");
+    }
+
+    pub fn close_tab(&mut self, tab_id: TabId) {
+        self.hibernate_tab(tab_id);
+    }
+
+    pub fn set_active_tab(&mut self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        self.real.sync_visibility(Some(tab_id));
+        let _ = tab_id;
+    }
+
+    /// Libera o foco de teclado do Chromium filho e devolve o foco X11 para a janela GTK4 pai.
+    /// Essencial para digitar na barra de endereço ou em diálogos sem vazar teclas para a página.
+    pub fn release_focus_to_gtk(&self, gtk_xid: Option<u64>) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            if let Ok(map) = self.real.browsers.lock() {
+                for browser in map.values() {
+                    if let Some(host) = browser.host() {
+                        host.set_focus(0);
+                    }
+                }
+            }
+            if let Some(xid) = gtk_xid {
+                crate::platform::x11::set_input_focus(cef::get_xdisplay().cast(), xid);
+            }
+        }
+        let _ = gtk_xid;
+    }
+
+    /// Devolve o foco de teclado para o Chromium da aba ativa (ex.: após apertar Enter na URL).
+    pub fn focus_browser(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+                && let Some(host) = browser.host()
+            {
+                host.set_focus(1);
+            }
+        }
+        let _ = tab_id;
+    }
+
+    pub fn set_viewport_rect(&self, rect: ViewportRect) {
+        #[cfg(feature = "cef-backend")]
+        {
+            if let Ok(mut vp) = self.real.viewport.lock() {
+                *vp = rect;
+            }
+            let active = self.real.active_tab.lock().ok().and_then(|g| *g);
+            self.real.sync_visibility(active);
+        }
+        let _ = rect;
+    }
+
+    #[allow(dead_code)]
+    pub fn pump_work(&self) {
+        pump_cef_work();
+    }
+
+    pub fn shutdown(&mut self) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let all: Vec<_> = self
+                .real
+                .browsers
+                .lock()
+                .map(|mut m| m.drain().collect())
+                .unwrap_or_default();
+            for (_, browser) in all {
+                if let Some(host) = browser.host() {
+                    host.close_browser(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        self.active_handles.clear();
+    }
+}

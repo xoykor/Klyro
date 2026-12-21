@@ -1,0 +1,26 @@
+[package]
+name = "klyro-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Núcleo do navegador Klyro: config, adblock nativo, cofre KWallet, importador Firefox, SQLite e hibernação de abas."
+
+[dependencies]
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+anyhow = "1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+directories = "6"
+libloading = "0.9"
+oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
+rand = "0.9"
+rusqlite = { version = "0.37" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync"] }
+toml = "0.9"
+tracing = "0.1"
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
