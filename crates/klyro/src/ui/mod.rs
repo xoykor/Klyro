@@ -1485,18 +1485,36 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             tab.blocked_count = count;
                         }
                     }
-                    BrowserEvent::NewTabRequested { url } => {
+                    BrowserEvent::NewTabRequested {
+                        url,
+                        incognito,
+                        activate,
+                    } => {
                         let id = {
                             let mut st = state.borrow_mut();
-                            let id = st.tabs.create_tab(url.clone(), false, false, true);
-                            st.persist_session();
+                            let id = if let Some(active_id) = st.tabs.active_id() {
+                                st.tabs
+                                    .create_tab_after(active_id, url.clone(), incognito, activate)
+                            } else {
+                                st.tabs.create_tab(url.clone(), false, incognito, activate)
+                            };
+                            if !incognito {
+                                st.persist_session();
+                            }
                             id
                         };
                         let xid = extract_xid(&viewport);
                         let mut host = cef_host.borrow_mut();
-                        host.ensure_browser(id, &url, false, xid);
-                        host.set_active_tab(id);
+                        host.ensure_browser(id, &url, incognito, xid);
+                        if activate {
+                            host.set_active_tab(id);
+                        }
                         need_rebuild = true;
+                    }
+                    BrowserEvent::CopyToClipboard { text } => {
+                        if let Some(display) = gtk::gdk::Display::default() {
+                            display.clipboard().set_text(&text);
+                        }
                     }
                     BrowserEvent::DownloadStarted {
                         download_key,

@@ -12,7 +12,8 @@ pub enum BrowserEvent {
     AudioStateChanged { tab_id: TabId, is_audible: bool },
     LoadingChanged { tab_id: TabId, is_loading: bool, can_back: bool, can_forward: bool },
     BlockedCountChanged { tab_id: TabId, count: u64 },
-    NewTabRequested { url: String },
+    NewTabRequested { url: String, incognito: bool, activate: bool },
+    CopyToClipboard { text: String },
     DownloadStarted { download_key: u32, url: String, suggested_name: String, total_bytes: i64 },
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
@@ -285,7 +286,11 @@ mod backend {
                 if let Some(url) = target_url {
                     let url_str = url.to_string();
                     if !url_str.is_empty() {
-                        let _ = self.shared.tx.send(BrowserEvent::NewTabRequested { url: url_str });
+                        let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
+                            url: url_str,
+                            incognito: false,
+                            activate: true,
+                        });
                         return 1; // Abre como nova aba vertical em vez de janela popup solta
                     }
                 }
@@ -570,6 +575,36 @@ setTimeout(check,500);
         }
 
         impl RequestHandler {
+            fn on_open_urlfrom_tab(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                target_url: Option<&CefString>,
+                target_disposition: WindowOpenDisposition,
+                _user_gesture: ::std::os::raw::c_int,
+            ) -> ::std::os::raw::c_int {
+                if target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
+                    || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
+                    || target_disposition == WindowOpenDisposition::NEW_POPUP
+                    || target_disposition == WindowOpenDisposition::NEW_WINDOW
+                {
+                    if let Some(url) = target_url {
+                        let url_str = url.to_string();
+                        if !url_str.is_empty() {
+                            let activate =
+                                target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
+                            let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
+                                url: url_str,
+                                incognito: false,
+                                activate,
+                            });
+                            return 1;
+                        }
+                    }
+                }
+                0
+            }
+
             fn resource_request_handler(
                 &self,
                 _browser: Option<&mut Browser>,
@@ -647,6 +682,171 @@ setTimeout(check,500);
         }
     }
 
+    const CMD_OPEN_LINK_NEW_TAB: i32 = 26_501;
+    const CMD_OPEN_LINK_NEW_TAB_ACTIVE: i32 = 26_502;
+    const CMD_OPEN_LINK_INCOGNITO: i32 = 26_503;
+    const CMD_COPY_LINK: i32 = 26_504;
+    const CMD_OPEN_IMAGE_NEW_TAB: i32 = 26_505;
+    const CMD_SAVE_IMAGE: i32 = 26_506;
+    const CMD_COPY_IMAGE_URL: i32 = 26_507;
+    const CMD_INSPECT: i32 = 26_508;
+
+    fn extract_link_url(params: &ContextMenuParams) -> String {
+        let link = CefString::from(&params.link_url()).to_string();
+        if !link.is_empty() {
+            link
+        } else {
+            CefString::from(&params.unfiltered_link_url()).to_string()
+        }
+    }
+
+    wrap_context_menu_handler! {
+        struct KlyroContextMenu {
+            shared: TabShared,
+        }
+
+        impl ContextMenuHandler {
+            fn on_before_context_menu(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                params: Option<&mut ContextMenuParams>,
+                model: Option<&mut MenuModel>,
+            ) {
+                let (Some(params), Some(model)) = (params, model) else {
+                    return;
+                };
+                let mut idx = 0usize;
+                let link_url = extract_link_url(params);
+                if !link_url.is_empty() {
+                    let lbl1 = CefString::from("Abrir link em nova aba");
+                    let lbl2 = CefString::from("Abrir link em nova aba (ir para aba)");
+                    let lbl3 = CefString::from("Abrir link em aba anônima");
+                    let lbl4 = CefString::from("Copiar endereço do link");
+                    model.insert_item_at(idx, CMD_OPEN_LINK_NEW_TAB, Some(&lbl1));
+                    idx += 1;
+                    model.insert_item_at(idx, CMD_OPEN_LINK_NEW_TAB_ACTIVE, Some(&lbl2));
+                    idx += 1;
+                    model.insert_item_at(idx, CMD_OPEN_LINK_INCOGNITO, Some(&lbl3));
+                    idx += 1;
+                    model.insert_item_at(idx, CMD_COPY_LINK, Some(&lbl4));
+                    idx += 1;
+                    model.insert_separator_at(idx);
+                    idx += 1;
+                }
+
+                let src_url = CefString::from(&params.source_url()).to_string();
+                if params.has_image_contents() != 0 && !src_url.is_empty() {
+                    let lbl_open = CefString::from("Abrir imagem em nova aba");
+                    let lbl_save = CefString::from("Salvar imagem como...");
+                    let lbl_copy = CefString::from("Copiar endereço da imagem");
+                    model.insert_item_at(idx, CMD_OPEN_IMAGE_NEW_TAB, Some(&lbl_open));
+                    idx += 1;
+                    model.insert_item_at(idx, CMD_SAVE_IMAGE, Some(&lbl_save));
+                    idx += 1;
+                    model.insert_item_at(idx, CMD_COPY_IMAGE_URL, Some(&lbl_copy));
+                    idx += 1;
+                    model.insert_separator_at(idx);
+                }
+
+                model.add_separator();
+                let lbl_inspect = CefString::from("Inspecionar elemento (F12)");
+                model.add_item(CMD_INSPECT, Some(&lbl_inspect));
+            }
+
+            fn on_context_menu_command(
+                &self,
+                browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                params: Option<&mut ContextMenuParams>,
+                command_id: ::std::os::raw::c_int,
+                _event_flags: EventFlags,
+            ) -> ::std::os::raw::c_int {
+                let Some(params) = params else { return 0 };
+                match command_id {
+                    CMD_OPEN_LINK_NEW_TAB => {
+                        let url = extract_link_url(params);
+                        if !url.is_empty() {
+                            let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
+                                url,
+                                incognito: false,
+                                activate: false,
+                            });
+                            return 1;
+                        }
+                    }
+                    CMD_OPEN_LINK_NEW_TAB_ACTIVE => {
+                        let url = extract_link_url(params);
+                        if !url.is_empty() {
+                            let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
+                                url,
+                                incognito: false,
+                                activate: true,
+                            });
+                            return 1;
+                        }
+                    }
+                    CMD_OPEN_LINK_INCOGNITO => {
+                        let url = extract_link_url(params);
+                        if !url.is_empty() {
+                            let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
+                                url,
+                                incognito: true,
+                                activate: true,
+                            });
+                            return 1;
+                        }
+                    }
+                    CMD_COPY_LINK => {
+                        let url = extract_link_url(params);
+                        if !url.is_empty() {
+                            let _ = self.shared.tx.send(BrowserEvent::CopyToClipboard { text: url });
+                            return 1;
+                        }
+                    }
+                    CMD_OPEN_IMAGE_NEW_TAB => {
+                        let url = CefString::from(&params.source_url()).to_string();
+                        if !url.is_empty() {
+                            let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
+                                url,
+                                incognito: false,
+                                activate: true,
+                            });
+                            return 1;
+                        }
+                    }
+                    CMD_SAVE_IMAGE => {
+                        let url = CefString::from(&params.source_url()).to_string();
+                        if !url.is_empty()
+                            && let Some(host) = browser.and_then(|b| b.host())
+                        {
+                            let cef_url = CefString::from(url.as_str());
+                            host.start_download(Some(&cef_url));
+                            return 1;
+                        }
+                    }
+                    CMD_COPY_IMAGE_URL => {
+                        let url = CefString::from(&params.source_url()).to_string();
+                        if !url.is_empty() {
+                            let _ = self.shared.tx.send(BrowserEvent::CopyToClipboard { text: url });
+                            return 1;
+                        }
+                    }
+                    CMD_INSPECT => {
+                        if let Some(host) = browser.and_then(|b| b.host()) {
+                            let win_info = WindowInfo::default();
+                            let settings = BrowserSettings::default();
+                            host.show_dev_tools(Some(&win_info), None, Some(&settings), None);
+                            return 1;
+                        }
+                    }
+                    _ => {}
+                }
+                0
+            }
+        }
+    }
+
     wrap_client! {
         struct KlyroClient {
             life_span: LifeSpanHandler,
@@ -654,6 +854,7 @@ setTimeout(check,500);
             load: LoadHandler,
             request: RequestHandler,
             download: DownloadHandler,
+            context_menu: ContextMenuHandler,
         }
 
         impl Client {
@@ -671,6 +872,9 @@ setTimeout(check,500);
             }
             fn download_handler(&self) -> Option<DownloadHandler> {
                 Some(self.download.clone())
+            }
+            fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+                Some(self.context_menu.clone())
             }
         }
     }
@@ -780,7 +984,8 @@ setTimeout(check,500);
                 KlyroDisplay::new(shared.clone()),
                 KlyroLoad::new(shared.clone()),
                 KlyroRequest::new(shared.clone()),
-                KlyroDownload::new(shared),
+                KlyroDownload::new(shared.clone()),
+                KlyroContextMenu::new(shared),
             );
             let url_cef = CefString::from(url);
             let mut ctx = if incognito {
