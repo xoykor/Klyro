@@ -1189,10 +1189,12 @@ setTimeout(check,500);
             parent_xid: u64,
             adblock: AdblockEngine,
             tx: Sender<BrowserEvent>,
+            start_visible: bool,
         ) {
             let rect = *self.viewport.lock().unwrap();
             let display = get_xdisplay().cast();
             // Container filho de 24 bits dentro da janela GTK4 de 32 bits (resolve BadMatch/visual mismatch no X11).
+            // Abas criadas em segundo plano nascem desmapeadas (evita piscar a janela inteira).
             let host_xid = x11::create_host_window_24bit(
                 display,
                 parent_xid,
@@ -1200,6 +1202,7 @@ setTimeout(check,500);
                 rect.y,
                 rect.width,
                 rect.height,
+                start_visible,
             );
             if host_xid != 0 {
                 self.host_windows.lock().unwrap().insert(tab_id, host_xid);
@@ -1374,6 +1377,17 @@ impl CefHost {
         incognito: bool,
         parent_xid: Option<u64>,
     ) {
+        self.ensure_browser_with_visibility(tab_id, url, incognito, parent_xid, true);
+    }
+
+    pub fn ensure_browser_with_visibility(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        incognito: bool,
+        parent_xid: Option<u64>,
+        start_visible: bool,
+    ) {
         #[cfg(feature = "cef-backend")]
         {
             let already_exists = self
@@ -1390,12 +1404,13 @@ impl CefHost {
                     xid,
                     self.adblock.clone(),
                     self.event_tx.clone(),
+                    start_visible,
                 );
             }
         }
         #[cfg(not(feature = "cef-backend"))]
         {
-            let _ = (url, incognito, parent_xid, &self.adblock, &self.event_tx);
+            let _ = (url, incognito, parent_xid, start_visible, &self.adblock, &self.event_tx);
             self.active_handles.entry(tab_id).or_insert(true);
         }
     }

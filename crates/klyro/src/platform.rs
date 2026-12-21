@@ -127,6 +127,7 @@ pub mod x11 {
         y: i32,
         w: i32,
         h: i32,
+        mapped: bool,
     ) -> u64 {
         if display.is_null() || gtk_parent_xid == 0 {
             return 0;
@@ -158,8 +159,10 @@ pub mod x11 {
                 mask,
                 &mut attrs,
             );
-            XMapWindow(display, win);
-            XRaiseWindow(display, win);
+            if mapped {
+                XMapWindow(display, win);
+                XRaiseWindow(display, win);
+            }
             XSync(display, 0);
             win as u64
         }

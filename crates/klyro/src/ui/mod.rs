@@ -1908,7 +1908,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         };
                         let xid = extract_xid(&viewport);
                         let mut host = cef_host.borrow_mut();
-                        host.ensure_browser(id, &url, incognito, xid);
+                        host.ensure_browser_with_visibility(id, &url, incognito, xid, activate);
                         if activate {
                             host.set_active_tab(id);
                         }
