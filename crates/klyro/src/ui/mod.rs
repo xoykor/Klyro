@@ -314,6 +314,15 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     sidebar.add_css_class("klyro-sidebar");
     sidebar.set_hexpand(false);
 
+    let tabs_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_width(false)
+        .build();
+    let tabs_area = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    tabs_area.append(&tabs_box);
+
     let new_tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     let new_tab_btn = gtk::Button::with_label("+ Nova aba");
     new_tab_btn.add_css_class("flat");
@@ -325,21 +334,16 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     incog_btn.set_tooltip_text(Some("Nova aba anônima (Ctrl+Shift+N)"));
     new_tab_row.append(&new_tab_btn);
     new_tab_row.append(&incog_btn);
-    sidebar.append(&new_tab_row);
+    tabs_area.append(&new_tab_row);
 
     let rail_new_tab_btn = gtk::Button::with_label("+");
     rail_new_tab_btn.add_css_class("flat");
     rail_new_tab_btn.add_css_class("klyro-rail-tab");
+    rail_new_tab_btn.set_halign(gtk::Align::Center);
     rail_new_tab_btn.set_tooltip_text(Some("Nova aba (Ctrl+T)"));
-    sidebar.append(&rail_new_tab_btn);
+    tabs_area.append(&rail_new_tab_btn);
 
-    let tabs_scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .propagate_natural_width(false)
-        .build();
-    let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    tabs_scroll.set_child(Some(&tabs_box));
+    tabs_scroll.set_child(Some(&tabs_area));
     sidebar.append(&tabs_scroll);
 
     let bottom_bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
