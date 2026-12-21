@@ -118,6 +118,7 @@ pub(crate) fn ensure_active_tab_browser(
         } else {
             host.ensure_browser(id, &url, incog, xid);
             host.set_active_tab(id);
+            host.focus_browser(id);
         }
     }
 }
@@ -845,6 +846,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             } else {
                                 host.ensure_browser(tab_id, &url, incog, xid);
                                 host.set_active_tab(tab_id);
+                                host.focus_browser(tab_id);
                             }
                         }
                         if let Some(f) = ref_sel.borrow().as_ref() {
@@ -976,6 +978,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             } else {
                                 host.ensure_browser(tab_id, &url, incog, xid);
                                 host.set_active_tab(tab_id);
+                                host.focus_browser(tab_id);
                             }
                         }
                         if let Some(f) = ref_sel.borrow().as_ref() {

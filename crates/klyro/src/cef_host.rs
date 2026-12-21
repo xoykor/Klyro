@@ -1060,7 +1060,7 @@ setTimeout(check,500);
         impl FocusHandler {
             fn on_set_focus(
                 &self,
-                _browser: Option<&mut Browser>,
+                browser: Option<&mut Browser>,
                 source: FocusSource,
             ) -> ::std::os::raw::c_int {
                 if source == FocusSource::NAVIGATION
@@ -1071,8 +1071,18 @@ setTimeout(check,500);
                 }
                 if source == FocusSource::SYSTEM {
                     self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
+                    if let Some(host) = browser.and_then(|b| b.host()) {
+                        let xid = host.window_handle();
+                        if xid != 0 {
+                            x11::set_input_focus(get_xdisplay().cast(), xid);
+                        }
+                    }
                 }
                 0
+            }
+
+            fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+                self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -1626,6 +1636,10 @@ impl CefHost {
                 && let Some(browser) = map.get(&tab_id)
                 && let Some(host) = browser.host()
             {
+                let xid = host.window_handle();
+                if xid != 0 {
+                    crate::platform::x11::set_input_focus(cef::get_xdisplay().cast(), xid);
+                }
                 host.set_focus(1);
             }
         }
