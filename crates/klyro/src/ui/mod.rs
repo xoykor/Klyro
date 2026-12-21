@@ -357,13 +357,18 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         .propagate_natural_width(false)
         .build();
     tabs_scroll.add_css_class("klyro-tabs-scroll");
-    let tabs_area = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    let tabs_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
     tabs_area.set_hexpand(true);
+    let tabs_top_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tabs_top_spacer.set_visible(false);
+    tabs_area.append(&tabs_top_spacer);
+
     let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
     tabs_box.set_hexpand(true);
     tabs_area.append(&tabs_box);
 
     let new_tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    new_tab_row.set_margin_top(3);
     let new_tab_btn = gtk::Button::with_label("+ Nova aba");
     new_tab_btn.add_css_class("flat");
     new_tab_btn.add_css_class("klyro-new-tab-btn");
@@ -377,12 +382,37 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     tabs_area.append(&new_tab_row);
 
     let rail_new_tab_btn = gtk::Button::with_label("+");
+    rail_new_tab_btn.set_margin_top(3);
     rail_new_tab_btn.add_css_class("flat");
     rail_new_tab_btn.add_css_class("klyro-rail-tab");
     rail_new_tab_btn.set_hexpand(true);
     rail_new_tab_btn.set_halign(gtk::Align::Fill);
     rail_new_tab_btn.set_tooltip_text(Some("Nova aba (Ctrl+T)"));
     tabs_area.append(&rail_new_tab_btn);
+
+    let tabs_bottom_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tabs_bottom_spacer.set_visible(false);
+    tabs_area.append(&tabs_bottom_spacer);
+
+    let freeze_top_px = Rc::new(Cell::new(0i32));
+    let freeze_bottom_px = Rc::new(Cell::new(0i32));
+    let freeze_gen = Rc::new(Cell::new(0u64));
+    let reset_tab_freeze: Rc<dyn Fn()> = {
+        let top_sp = tabs_top_spacer.clone();
+        let bot_sp = tabs_bottom_spacer.clone();
+        let top_px = freeze_top_px.clone();
+        let bot_px = freeze_bottom_px.clone();
+        let fgen = freeze_gen.clone();
+        Rc::new(move || {
+            fgen.set(fgen.get().wrapping_add(1));
+            top_px.set(0);
+            bot_px.set(0);
+            top_sp.set_size_request(-1, 0);
+            top_sp.set_visible(false);
+            bot_sp.set_size_request(-1, 0);
+            bot_sp.set_visible(false);
+        })
+    };
 
     tabs_scroll.set_child(Some(&tabs_area));
     sidebar.append(&tabs_scroll);
@@ -595,8 +625,120 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         })
     };
 
-    // Reconstrói a lista vertical de abas (com favicons reais + menu de contexto no botão direito).
+    // Fecha uma aba mantendo a posição vertical da aba atual congelada por 2s (facilita fechar várias em sequência).
     let rebuild_tabs_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let close_tab_with_freeze: Rc<dyn Fn(TabId)> = {
+        let state = state.clone();
+        let cef_host = cef_host.clone();
+        let viewport = viewport.clone();
+        let tabs_scroll = tabs_scroll.clone();
+        let tabs_box = tabs_box.clone();
+        let top_sp = tabs_top_spacer.clone();
+        let bot_sp = tabs_bottom_spacer.clone();
+        let top_px = freeze_top_px.clone();
+        let bot_px = freeze_bottom_px.clone();
+        let fgen = freeze_gen.clone();
+        let rebuild_tabs_ref = rebuild_tabs_ref.clone();
+        Rc::new(move |tab_id: TabId| {
+            let prev_scroll = tabs_scroll.vadjustment().value();
+            let (closed_idx, prev_active_idx, prev_len, collapsed) = {
+                let st = state.borrow();
+                let tabs = st.tabs.tabs();
+                let c_idx = tabs.iter().position(|t| t.id == tab_id);
+                let a_idx = st
+                    .tabs
+                    .active_id()
+                    .and_then(|aid| tabs.iter().position(|t| t.id == aid));
+                (c_idx, a_idx, tabs.len(), st.sidebar_collapsed)
+            };
+
+            let fallback_h = if collapsed {
+                px(42, ui_scale)
+            } else {
+                px(36, ui_scale)
+            };
+            let row_stride = closed_idx
+                .and_then(|idx| {
+                    let mut child = tabs_box.first_child();
+                    let mut seen = 0usize;
+                    while let Some(w) = child {
+                        // Em modo expandido há cabeçalhos de seção (`klyro-section-label`).
+                        if !w.has_css_class("klyro-section-label") {
+                            if seen == idx {
+                                let h = w.height();
+                                return (h > 0).then_some(h + 3);
+                            }
+                            seen += 1;
+                        }
+                        child = w.next_sibling();
+                    }
+                    None
+                })
+                .unwrap_or(fallback_h + 3);
+
+            {
+                let mut st = state.borrow_mut();
+                st.tabs.close_tab(tab_id);
+                if st.tabs.tabs().is_empty() {
+                    let home = st.config.home_url.clone();
+                    st.tabs.create_tab(home, false, false, true);
+                }
+                st.persist_session();
+            }
+            {
+                let mut host = cef_host.borrow_mut();
+                host.close_tab(tab_id);
+                ensure_active_tab_browser(&state, &mut host, &viewport);
+            }
+
+            if prev_len > 1
+                && let (Some(c_idx), Some(a_idx)) = (closed_idx, prev_active_idx)
+            {
+                if c_idx < a_idx || (c_idx == a_idx && c_idx == prev_len - 1) {
+                    let next = top_px.get() + row_stride;
+                    top_px.set(next);
+                    top_sp.set_size_request(-1, next);
+                    top_sp.set_visible(true);
+                } else {
+                    let next = bot_px.get() + row_stride;
+                    bot_px.set(next);
+                    bot_sp.set_size_request(-1, next);
+                    bot_sp.set_visible(true);
+                }
+
+                let my_gen = fgen.get().wrapping_add(1);
+                fgen.set(my_gen);
+                let top_sp_r = top_sp.clone();
+                let bot_sp_r = bot_sp.clone();
+                let top_px_r = top_px.clone();
+                let bot_px_r = bot_px.clone();
+                let fgen_r = fgen.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                    if fgen_r.get() == my_gen {
+                        top_px_r.set(0);
+                        bot_px_r.set(0);
+                        top_sp_r.set_size_request(-1, 0);
+                        top_sp_r.set_visible(false);
+                        bot_sp_r.set_size_request(-1, 0);
+                        bot_sp_r.set_visible(false);
+                    }
+                });
+            }
+
+            let ref_idle = rebuild_tabs_ref.clone();
+            let scroll_idle = tabs_scroll.clone();
+            gtk::glib::idle_add_local_once(move || {
+                if let Some(f) = ref_idle.borrow().as_ref() {
+                    f();
+                }
+                if prev_scroll > 0.0 {
+                    scroll_idle.vadjustment().set_value(prev_scroll);
+                }
+            });
+        })
+    };
+
+    // Reconstrói a lista vertical de abas (com favicons reais + menu de contexto no botão direito).
     let rebuild_tabs: Rc<dyn Fn()> = {
         let state = state.clone();
         let cef_host = cef_host.clone();
@@ -606,6 +748,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let refresh_viewport_info = refresh_viewport_info.clone();
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
         let grab_url = grab_url_bar_focus.clone();
+        let close_tab_fn = close_tab_with_freeze.clone();
         Rc::new(move || {
             while let Some(c) = tabs_box.first_child() {
                 tabs_box.remove(&c);
@@ -647,31 +790,9 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
 
                 // Clique do meio fecha a aba imediatamente (estilo Firefox/Chrome).
                 let mid = gtk::GestureClick::builder().button(2).build();
-                let st_mc = state.clone();
-                let host_mc = cef_host.clone();
-                let vp_mc = vp_rebuild.clone();
-                let ref_mc = rebuild_tabs_ref.clone();
+                let cf = close_tab_fn.clone();
                 mid.connect_released(move |_, _, _, _| {
-                    {
-                        let mut st = st_mc.borrow_mut();
-                        st.tabs.close_tab(tab_id);
-                        if st.tabs.tabs().is_empty() {
-                            let home = st.config.home_url.clone();
-                            st.tabs.create_tab(home, false, false, true);
-                        }
-                        st.persist_session();
-                    }
-                    {
-                        let mut host = host_mc.borrow_mut();
-                        host.close_tab(tab_id);
-                        ensure_active_tab_browser(&st_mc, &mut host, &vp_mc);
-                    }
-                    let ref_idle = ref_mc.clone();
-                    gtk::glib::idle_add_local_once(move || {
-                        if let Some(f) = ref_idle.borrow().as_ref() {
-                            f();
-                        }
-                    });
+                    cf(tab_id);
                 });
                 widget.add_controller(mid);
             };
@@ -748,31 +869,9 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     close_btn.set_valign(gtk::Align::Start);
                     close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W ou clique do meio)"));
                     {
-                        let state_cl = state.clone();
-                        let host_cl = cef_host.clone();
-                        let vp_cl = vp_rebuild.clone();
-                        let ref_cl = rebuild_tabs_ref.clone();
+                        let cf = close_tab_fn.clone();
                         close_btn.connect_clicked(move |_| {
-                            {
-                                let mut st = state_cl.borrow_mut();
-                                st.tabs.close_tab(tab_id);
-                                if st.tabs.tabs().is_empty() {
-                                    let home = st.config.home_url.clone();
-                                    st.tabs.create_tab(home, false, false, true);
-                                }
-                                st.persist_session();
-                            }
-                            {
-                                let mut host = host_cl.borrow_mut();
-                                host.close_tab(tab_id);
-                                ensure_active_tab_browser(&state_cl, &mut host, &vp_cl);
-                            }
-                            let ref_idle = ref_cl.clone();
-                            gtk::glib::idle_add_local_once(move || {
-                                if let Some(f) = ref_idle.borrow().as_ref() {
-                                    f();
-                                }
-                            });
+                            cf(tab_id);
                         });
                     }
                     overlay.add_overlay(&close_btn);
@@ -922,31 +1021,9 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     close_btn.add_css_class("flat");
                     close_btn.add_css_class("klyro-tab-close-btn");
                     close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W)"));
-                    let state_cl = state.clone();
-                    let host_cl = cef_host.clone();
-                    let vp_cl = vp_rebuild.clone();
-                    let ref_cl = rebuild_tabs_ref.clone();
+                    let cf = close_tab_fn.clone();
                     close_btn.connect_clicked(move |_| {
-                        {
-                            let mut st = state_cl.borrow_mut();
-                            st.tabs.close_tab(tab_id);
-                            if st.tabs.tabs().is_empty() {
-                                let home = st.config.home_url.clone();
-                                st.tabs.create_tab(home, false, false, true);
-                            }
-                            st.persist_session();
-                        }
-                        {
-                            let mut host = host_cl.borrow_mut();
-                            host.close_tab(tab_id);
-                            ensure_active_tab_browser(&state_cl, &mut host, &vp_cl);
-                        }
-                        let ref_idle = ref_cl.clone();
-                        gtk::glib::idle_add_local_once(move || {
-                            if let Some(f) = ref_idle.borrow().as_ref() {
-                                f();
-                            }
-                        });
+                        cf(tab_id);
                     });
 
                     row.append(&close_btn);
@@ -1241,7 +1318,9 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let rebuild_tabs = rebuild_tabs.clone();
         let url_entry = url_entry.clone();
         let suppress_ac = suppress_ac.clone();
+        let reset_freeze = reset_tab_freeze.clone();
         Rc::new(move |incognito: bool| {
+            reset_freeze();
             let (id, url) = {
                 let mut st = state.borrow_mut();
                 let url = if incognito {
@@ -1660,6 +1739,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let nav = navigate_active.clone();
         let refresh = refresh_viewport_info.clone();
         let zoom_btn = zoom_btn.clone();
+        let close_tab_key = close_tab_with_freeze.clone();
 
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
@@ -1725,25 +1805,9 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::w) | (true, false, gtk::gdk::Key::W) => {
-                    let closed = {
-                        let mut st = state.borrow_mut();
-                        let id = st.tabs.active_id();
-                        if let Some(id) = id {
-                            st.tabs.close_tab(id);
-                            if st.tabs.tabs().is_empty() {
-                                let home = st.config.home_url.clone();
-                                st.tabs.create_tab(home, false, false, true);
-                            }
-                            st.persist_session();
-                        }
-                        id
-                    };
-                    if let Some(id) = closed {
-                        let mut h = cef_host.borrow_mut();
-                        h.close_tab(id);
-                        ensure_active_tab_browser(&state, &mut h, &viewport);
+                    if let Some(id) = state.borrow().tabs.active_id() {
+                        close_tab_key(id);
                     }
-                    rebuild();
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::b) | (true, false, gtk::gdk::Key::B) => {
