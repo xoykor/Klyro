@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="./target/release/klyro"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="${ROOT_DIR}/target/release/klyro"
 if [[ ! -x "$BIN" ]]; then
-    BIN="./target/debug/klyro"
+    BIN="${ROOT_DIR}/target/debug/klyro"
 fi
 
 if [[ ! -x "$BIN" ]]; then
-    echo "Binário Klyro não encontrado. Execute: cargo build --release"
+    echo "Binário Klyro não encontrado. Execute: cargo build --release --features klyro/cef-backend"
     exit 1
 fi
 

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Klyro
+GenericName=Navegador Web
+Comment=Navegador nativo ultra-otimizado em Rust + CEF com abas verticais, adblock nativo e cofre KWallet
+Exec=/home/x/Documentos/Navegador/scripts/run-klyro.sh %U
+Icon=br.klyro.Browser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=klyro
+Keywords=browser;navegador;web;internet;klyro;
