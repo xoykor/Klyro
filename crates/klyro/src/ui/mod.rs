@@ -366,6 +366,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
 
     let ac_items: Rc<RefCell<Vec<UrlSuggestion>>> = Rc::new(RefCell::new(Vec::new()));
     let ac_selected: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    let ac_pending_icons: Rc<RefCell<Vec<(String, gtk::Image)>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let suppress_ac: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let url_focused: Rc<Cell<bool>> = Rc::new(Cell::new(false));
 
@@ -1314,14 +1316,18 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let ac_popover = ac_popover.clone();
         let ac_items = ac_items.clone();
         let ac_selected = ac_selected.clone();
+        let ac_pending_icons = ac_pending_icons.clone();
+        let favicons = favicons.clone();
         let nav = navigate_active.clone();
         let url_entry = url_entry.clone();
+        let url_box = url_box.clone();
         let url_focused = url_focused.clone();
         let suppress_ac = suppress_ac.clone();
         Rc::new(move |raw_query: &str| {
             while let Some(c) = ac_list.first_child() {
                 ac_list.remove(&c);
             }
+            ac_pending_icons.borrow_mut().clear();
             let q = raw_query.trim();
             if q.chars().count() < 3 {
                 ac_items.borrow_mut().clear();
@@ -1352,6 +1358,12 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 return;
             }
 
+            let target_w = url_box
+                .width()
+                .max(px(460, ui_scale))
+                .min(px(760, ui_scale));
+            ac_list.set_size_request(target_w, -1);
+
             *ac_items.borrow_mut() = suggestions.clone();
             ac_selected.set(None);
 
@@ -1361,17 +1373,38 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 btn.add_css_class("klyro-suggest-row");
                 btn.set_can_focus(false);
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let icon_name = if item.is_bookmark {
-                    "starred-symbolic"
-                } else if item.url.starts_with("http") {
-                    "clock-symbolic"
+                let icon_px = px(16, ui_scale);
+                let is_http = item.url.starts_with("http://") || item.url.starts_with("https://");
+                let icon = if is_http {
+                    if let Some(tex) = favicons.borrow_mut().get_or_fetch(&item.url, None) {
+                        let img = gtk::Image::from_paintable(Some(&tex));
+                        img.set_pixel_size(icon_px);
+                        img.add_css_class("klyro-favicon");
+                        img
+                    } else {
+                        let fallback = if item.is_bookmark {
+                            "starred-symbolic"
+                        } else {
+                            "globe-symbolic"
+                        };
+                        let img = gtk::Image::from_icon_name(fallback);
+                        img.set_pixel_size(icon_px);
+                        img.add_css_class("dim-label");
+                        ac_pending_icons
+                            .borrow_mut()
+                            .push((item.url.clone(), img.clone()));
+                        img
+                    }
                 } else {
-                    "preferences-system-search-symbolic"
+                    let img = gtk::Image::from_icon_name("preferences-system-search-symbolic");
+                    img.set_pixel_size(icon_px);
+                    img.add_css_class("dim-label");
+                    img
                 };
-                let icon = gtk::Image::from_icon_name(icon_name);
-                icon.set_pixel_size(px(16, ui_scale));
-                icon.add_css_class("dim-label");
+
                 let texts = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                texts.set_hexpand(true);
+                texts.set_overflow(gtk::Overflow::Hidden);
                 let title_text = if item.title.is_empty() {
                     &item.url
                 } else {
@@ -1380,11 +1413,13 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 let t_lbl = gtk::Label::new(Some(title_text));
                 t_lbl.add_css_class("klyro-suggest-title");
                 t_lbl.set_xalign(0.0);
+                t_lbl.set_max_width_chars(64);
                 t_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
                 let u_lbl = gtk::Label::new(Some(&item.url));
                 u_lbl.add_css_class("klyro-suggest-url");
                 u_lbl.set_xalign(0.0);
+                u_lbl.set_max_width_chars(76);
                 u_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
                 texts.append(&t_lbl);
@@ -2108,6 +2143,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let download_ids = download_ids.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         let favicons = favicons.clone();
+        let ac_pending_icons = ac_pending_icons.clone();
         let last_rect = Rc::new(RefCell::new((0i32, 0i32, 0i32, 0i32)));
         let win_w = window.clone();
         let cs_pump = content_stack.clone();
@@ -2133,6 +2169,22 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
             crate::cef_host::pump_cef_work();
 
             let mut need_rebuild = favicons.borrow_mut().poll_ready();
+            if need_rebuild {
+                let mut pending = ac_pending_icons.borrow_mut();
+                if !pending.is_empty() {
+                    let mut fav = favicons.borrow_mut();
+                    pending.retain(|(url, img)| {
+                        if let Some(tex) = fav.get_or_fetch(url, None) {
+                            img.set_paintable(Some(&tex));
+                            img.remove_css_class("dim-label");
+                            img.add_css_class("klyro-favicon");
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
             let events = cef_host.borrow().poll_events();
             if events.is_empty() {
                 if need_rebuild {
