@@ -11,7 +11,7 @@ use favicons::FaviconCache;
 use klyro_core::{TabEntry, TabId, ThemeMode, UrlSuggestion, extract_host, resolve_input};
 use state::{AppState, SharedState};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -425,6 +425,11 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
 
     let freeze_bottom_px = Rc::new(Cell::new(0i32));
     let freeze_gen = Rc::new(Cell::new(0u64));
+    let known_tabs: Rc<RefCell<Option<HashSet<TabId>>>> = Rc::new(RefCell::new(None));
+    let bg_pulse_tabs: Rc<RefCell<HashSet<TabId>>> = Rc::new(RefCell::new(HashSet::new()));
+    let closing_tabs: Rc<RefCell<HashSet<TabId>>> = Rc::new(RefCell::new(HashSet::new()));
+    let tab_revealers: Rc<RefCell<HashMap<TabId, gtk::Revealer>>> =
+        Rc::new(RefCell::new(HashMap::new()));
     let reset_tab_freeze: Rc<dyn Fn()> = {
         let bot_sp = tabs_bottom_spacer.clone();
         let bot_px = freeze_bottom_px.clone();
@@ -771,113 +776,136 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         })
     };
 
-    // Fecha uma aba sem nunca empurrar a primeira aba (ou abas fixadas) para baixo.
-    // Usa apenas `tabs_bottom_spacer` por 2s para manter a altura rolável estável ao fechar várias abas em sequência.
+    // Fecha uma aba com animação suave de colapso/fade sem empurrar a primeira aba (ou fixadas) para baixo.
+    // Usa `tabs_bottom_spacer` por 2s para manter a altura rolável estável ao fechar várias abas em sequência.
     let close_tab_with_freeze: Rc<dyn Fn(TabId)> = {
         let state = state.clone();
         let cef_host = cef_host.clone();
         let viewport = viewport.clone();
         let tabs_scroll = tabs_scroll.clone();
-        let tabs_box = tabs_box.clone();
         let bot_sp = tabs_bottom_spacer.clone();
         let bot_px = freeze_bottom_px.clone();
         let fgen = freeze_gen.clone();
+        let closing_tabs = closing_tabs.clone();
+        let tab_revealers = tab_revealers.clone();
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
         Rc::new(move |tab_id: TabId| {
-            let prev_scroll = tabs_scroll.vadjustment().value();
-            let (closed_idx, prev_active_idx, prev_len, collapsed) = {
-                let st = state.borrow();
-                let tabs = st.tabs.tabs();
-                let c_idx = tabs.iter().position(|t| t.id == tab_id);
-                let a_idx = st
-                    .tabs
-                    .active_id()
-                    .and_then(|aid| tabs.iter().position(|t| t.id == aid));
-                (c_idx, a_idx, tabs.len(), st.sidebar_collapsed)
-            };
+            // Evita fechamento duplo durante os 150ms da animação.
+            if !closing_tabs.borrow_mut().insert(tab_id) {
+                return;
+            }
 
+            let collapsed = state.borrow().sidebar_collapsed;
             let fallback_h = if collapsed {
                 px(42, ui_scale)
             } else {
                 px(36, ui_scale)
             };
-            let row_stride = closed_idx
-                .and_then(|idx| {
-                    let mut child = tabs_box.first_child();
-                    let mut seen = 0usize;
-                    while let Some(w) = child {
-                        // Em modo expandido há cabeçalhos de seção (`klyro-section-label`).
-                        if !w.has_css_class("klyro-section-label") {
-                            if seen == idx {
-                                let h = w.height();
-                                return (h > 0).then_some(h + 3);
-                            }
-                            seen += 1;
-                        }
-                        child = w.next_sibling();
-                    }
-                    None
+
+            let rev_opt = tab_revealers.borrow().get(&tab_id).cloned();
+            let row_stride = rev_opt
+                .as_ref()
+                .and_then(|r| {
+                    let h = r.height();
+                    (h > 0).then_some(h + 3)
                 })
                 .unwrap_or(fallback_h + 3);
 
-            {
-                let mut st = state.borrow_mut();
-                st.tabs.close_tab(tab_id);
-                if st.tabs.tabs().is_empty() {
-                    let home = st.config.home_url.clone();
-                    st.tabs.create_tab(home, false, false, true);
+            // Dispara animação de saída (fade + slide collapse).
+            if let Some(rev) = rev_opt {
+                if let Some(child) = rev.child() {
+                    child.add_css_class("klyro-tab-closing");
                 }
-                st.persist_session();
-            }
-            {
-                let mut host = cef_host.borrow_mut();
-                host.close_tab(tab_id);
-                ensure_active_tab_browser(&state, &mut host, &viewport);
+                rev.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+                rev.set_transition_duration(140);
+                rev.set_reveal_child(false);
             }
 
-            let mut next_scroll = prev_scroll;
-            if prev_len > 1
-                && let (Some(c_idx), Some(a_idx)) = (closed_idx, prev_active_idx)
-            {
-                let next = bot_px.get() + row_stride;
-                bot_px.set(next);
-                bot_sp.set_size_request(-1, next);
-                bot_sp.set_visible(true);
-
-                // Se fechou uma aba acima da ativa enquanto estava rolado para baixo,
-                // compensa pelo scroll (nunca criando espaço vazio acima da 1ª aba/fixadas).
-                if c_idx < a_idx && prev_scroll > 0.0 {
-                    next_scroll = (prev_scroll - row_stride as f64).max(0.0);
+            let state = state.clone();
+            let cef_host = cef_host.clone();
+            let viewport = viewport.clone();
+            let tabs_scroll = tabs_scroll.clone();
+            let bot_sp = bot_sp.clone();
+            let bot_px = bot_px.clone();
+            let fgen = fgen.clone();
+            let closing_tabs = closing_tabs.clone();
+            let rebuild_tabs_ref = rebuild_tabs_ref.clone();
+            gtk::glib::timeout_add_local_once(Duration::from_millis(145), move || {
+                closing_tabs.borrow_mut().remove(&tab_id);
+                let prev_scroll = tabs_scroll.vadjustment().value();
+                let (closed_idx, prev_active_idx, prev_len) = {
+                    let st = state.borrow();
+                    let tabs = st.tabs.tabs();
+                    let c_idx = tabs.iter().position(|t| t.id == tab_id);
+                    let a_idx = st
+                        .tabs
+                        .active_id()
+                        .and_then(|aid| tabs.iter().position(|t| t.id == aid));
+                    (c_idx, a_idx, tabs.len())
+                };
+                if closed_idx.is_none() {
+                    return;
                 }
 
-                let my_gen = fgen.get().wrapping_add(1);
-                fgen.set(my_gen);
-                let bot_sp_r = bot_sp.clone();
-                let bot_px_r = bot_px.clone();
-                let fgen_r = fgen.clone();
-                gtk::glib::timeout_add_local_once(Duration::from_secs(2), move || {
-                    if fgen_r.get() == my_gen {
-                        bot_px_r.set(0);
-                        bot_sp_r.set_size_request(-1, 0);
-                        bot_sp_r.set_visible(false);
+                {
+                    let mut st = state.borrow_mut();
+                    st.tabs.close_tab(tab_id);
+                    if st.tabs.tabs().is_empty() {
+                        let home = st.config.home_url.clone();
+                        st.tabs.create_tab(home, false, false, true);
+                    }
+                    st.persist_session();
+                }
+                {
+                    let mut host = cef_host.borrow_mut();
+                    host.close_tab(tab_id);
+                    ensure_active_tab_browser(&state, &mut host, &viewport);
+                }
+
+                let mut next_scroll = prev_scroll;
+                if prev_len > 1
+                    && let (Some(c_idx), Some(a_idx)) = (closed_idx, prev_active_idx)
+                {
+                    let next = bot_px.get() + row_stride;
+                    bot_px.set(next);
+                    bot_sp.set_size_request(-1, next);
+                    bot_sp.set_visible(true);
+
+                    // Se fechou uma aba acima da ativa enquanto estava rolado para baixo,
+                    // compensa pelo scroll (nunca criando espaço vazio acima da 1ª aba/fixadas).
+                    if c_idx < a_idx && prev_scroll > 0.0 {
+                        next_scroll = (prev_scroll - row_stride as f64).max(0.0);
+                    }
+
+                    let my_gen = fgen.get().wrapping_add(1);
+                    fgen.set(my_gen);
+                    let bot_sp_r = bot_sp.clone();
+                    let bot_px_r = bot_px.clone();
+                    let fgen_r = fgen.clone();
+                    gtk::glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                        if fgen_r.get() == my_gen {
+                            bot_px_r.set(0);
+                            bot_sp_r.set_size_request(-1, 0);
+                            bot_sp_r.set_visible(false);
+                        }
+                    });
+                }
+
+                let ref_idle = rebuild_tabs_ref.clone();
+                let scroll_idle = tabs_scroll.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    if let Some(f) = ref_idle.borrow().as_ref() {
+                        f();
+                    }
+                    if next_scroll > 0.0 {
+                        scroll_idle.vadjustment().set_value(next_scroll);
                     }
                 });
-            }
-
-            let ref_idle = rebuild_tabs_ref.clone();
-            let scroll_idle = tabs_scroll.clone();
-            gtk::glib::idle_add_local_once(move || {
-                if let Some(f) = ref_idle.borrow().as_ref() {
-                    f();
-                }
-                if next_scroll > 0.0 {
-                    scroll_idle.vadjustment().set_value(next_scroll);
-                }
             });
         })
     };
 
-    // Reconstrói a lista vertical de abas (com favicons reais + menu de contexto no botão direito).
+    // Reconstrói a lista vertical de abas (com favicons reais, animações e menu de contexto).
     let rebuild_tabs: Rc<dyn Fn()> = {
         let state = state.clone();
         let cef_host = cef_host.clone();
@@ -888,10 +916,16 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
         let grab_url = grab_url_bar_focus.clone();
         let close_tab_fn = close_tab_with_freeze.clone();
+        let known_tabs = known_tabs.clone();
+        let bg_pulse_tabs = bg_pulse_tabs.clone();
+        let closing_tabs = closing_tabs.clone();
+        let tab_revealers = tab_revealers.clone();
         Rc::new(move || {
             while let Some(c) = tabs_box.first_child() {
                 tabs_box.remove(&c);
             }
+            tab_revealers.borrow_mut().clear();
+
             let (tabs_snapshot, active_id, collapsed) = {
                 let st = state.borrow();
                 (
@@ -899,6 +933,66 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     st.tabs.active_id(),
                     st.sidebar_collapsed,
                 )
+            };
+
+            // Descobre abas recém-criadas (sem animar as abas restauradas no primeiro boot).
+            let newly_added: HashSet<TabId> = {
+                let mut known = known_tabs.borrow_mut();
+                match known.as_mut() {
+                    None => {
+                        *known = Some(tabs_snapshot.iter().map(|t| t.id).collect());
+                        HashSet::new()
+                    }
+                    Some(set) => {
+                        let mut added = HashSet::new();
+                        for t in &tabs_snapshot {
+                            if set.insert(t.id) {
+                                added.insert(t.id);
+                            }
+                        }
+                        set.retain(|id| tabs_snapshot.iter().any(|t| t.id == *id));
+                        added
+                    }
+                }
+            };
+
+            let wrap_tab_animated = |tab_id: TabId, child: &gtk::Widget| -> gtk::Revealer {
+                let is_closing = closing_tabs.borrow().contains(&tab_id);
+                let is_entering = !is_closing && newly_added.contains(&tab_id);
+                let is_bg_pulse = !is_closing && bg_pulse_tabs.borrow_mut().remove(&tab_id);
+
+                let rev = gtk::Revealer::builder()
+                    .transition_type(gtk::RevealerTransitionType::SlideDown)
+                    .transition_duration(180)
+                    .reveal_child(!is_entering && !is_closing)
+                    .build();
+                rev.add_css_class("klyro-tab-revealer");
+                rev.set_hexpand(true);
+                if is_closing {
+                    child.add_css_class("klyro-tab-closing");
+                }
+                if is_entering {
+                    child.add_css_class("klyro-tab-entering");
+                    let rev_in = rev.clone();
+                    let child_in = child.clone();
+                    gtk::glib::idle_add_local_once(move || {
+                        rev_in.set_reveal_child(true);
+                        let c_rem = child_in.clone();
+                        gtk::glib::timeout_add_local_once(Duration::from_millis(220), move || {
+                            c_rem.remove_css_class("klyro-tab-entering");
+                        });
+                    });
+                }
+                if is_bg_pulse {
+                    child.add_css_class("klyro-tab-bg-pulse");
+                    let child_p = child.clone();
+                    gtk::glib::timeout_add_local_once(Duration::from_millis(760), move || {
+                        child_p.remove_css_class("klyro-tab-bg-pulse");
+                    });
+                }
+                rev.set_child(Some(child));
+                tab_revealers.borrow_mut().insert(tab_id, rev.clone());
+                rev
             };
 
             let pinned: Vec<_> = tabs_snapshot.iter().filter(|t| t.pinned).collect();
@@ -1050,7 +1144,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         overlay.add_overlay(&audio_btn);
                     }
 
-                    tabs_box.append(&overlay);
+                    let wrapped = wrap_tab_animated(tab_id, overlay.upcast_ref());
+                    tabs_box.append(&wrapped);
                 }
                 refresh_viewport_info();
                 return;
@@ -1168,7 +1263,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     });
 
                     row.append(&close_btn);
-                    tabs_box.append(&row);
+                    let wrapped = wrap_tab_animated(tab_id, row.upcast_ref());
+                    tabs_box.append(&wrapped);
                 }
             };
 
@@ -2144,6 +2240,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let sync_bounds = sync_viewport_bounds.clone();
         let favicons = favicons.clone();
         let ac_pending_icons = ac_pending_icons.clone();
+        let bg_pulse_tabs = bg_pulse_tabs.clone();
         let last_rect = Rc::new(RefCell::new((0i32, 0i32, 0i32, 0i32)));
         let win_w = window.clone();
         let cs_pump = content_stack.clone();
@@ -2284,6 +2381,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         host.ensure_browser_with_visibility(id, &url, incognito, xid, activate);
                         if activate {
                             host.set_active_tab(id);
+                        } else {
+                            bg_pulse_tabs.borrow_mut().insert(id);
                         }
                         need_rebuild = true;
                     }
