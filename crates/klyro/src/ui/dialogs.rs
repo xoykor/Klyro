@@ -2,9 +2,11 @@ use crate::platform::copy_secret_with_auto_clear;
 use crate::ui::state::SharedState;
 use adw::prelude::*;
 use klyro_core::{
-    SearchEngine, ThemeMode, discover_firefox_profiles, generate_password,
-    import_bookmarks_from_profile, import_history_from_profile, import_passwords_from_csv,
-    import_passwords_from_profile,
+    BitwardenStatus, SearchEngine, ThemeMode, bitwarden_get_password, bitwarden_list,
+    bitwarden_lock, bitwarden_status, bitwarden_sync, bitwarden_unlock,
+    discover_firefox_profiles, filter_query_for_url, generate_password,
+    import_bitwarden_into_local_vault, import_bookmarks_from_profile,
+    import_history_from_profile, import_passwords_from_csv, import_passwords_from_profile,
 };
 use std::rc::Rc;
 
@@ -19,17 +21,78 @@ fn make_dialog_window(parent: &adw::ApplicationWindow, title: &str, width: i32, 
     win
 }
 
-/// Gerenciador de senhas integrado ao KWallet / Secret Service.
+/// Gerenciador de senhas integrado ao Bitwarden (`rbw`/`bw`) + cofre local KWallet.
 pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState) {
-    let win = make_dialog_window(parent, "Cofre de Senhas — Klyro", 640, 520);
+    let win = make_dialog_window(parent, "Cofre de Senhas — Klyro", 680, 560);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
+    let stack = adw::ViewStack::new();
+    let switcher = adw::ViewSwitcher::builder().stack(&stack).build();
+    header.set_title_widget(Some(&switcher));
+
     let add_btn = gtk::Button::from_icon_name("list-add-symbolic");
-    add_btn.set_tooltip_text(Some("Adicionar credencial"));
+    add_btn.set_tooltip_text(Some("Adicionar credencial no cofre local"));
     header.pack_end(&add_btn);
     root.append(&header);
 
+    // ==================== Aba 1: Bitwarden (nuvem grátis / Vaultwarden) ====================
+    let bw_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    bw_box.set_margin_top(12);
+    bw_box.set_margin_bottom(12);
+    bw_box.set_margin_start(14);
+    bw_box.set_margin_end(14);
+
+    let bw_status_label = gtk::Label::new(Some("Verificando Bitwarden..."));
+    bw_status_label.set_xalign(0.0);
+    bw_status_label.set_wrap(true);
+    bw_status_label.add_css_class("dim-label");
+    bw_box.append(&bw_status_label);
+
+    let bw_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let bw_unlock_btn = gtk::Button::with_label("Desbloquear");
+    bw_unlock_btn.add_css_class("suggested-action");
+    let bw_lock_btn = gtk::Button::with_label("Bloquear");
+    let bw_sync_btn = gtk::Button::with_label("Sincronizar");
+    let bw_mirror_btn = gtk::Button::with_label("Copiar p/ cofre local");
+    bw_mirror_btn.set_tooltip_text(Some("Salva uma cópia criptografada offline no cofre KWallet"));
+    bw_actions.append(&bw_unlock_btn);
+    bw_actions.append(&bw_lock_btn);
+    bw_actions.append(&bw_sync_btn);
+    bw_actions.append(&bw_mirror_btn);
+    bw_box.append(&bw_actions);
+
+    let bw_search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let bw_search = gtk::SearchEntry::builder()
+        .placeholder_text("Buscar no Bitwarden por site ou usuário...")
+        .hexpand(true)
+        .build();
+    let active_site_filter = state
+        .borrow()
+        .tabs
+        .active_tab()
+        .map(|t| filter_query_for_url(&t.url))
+        .unwrap_or_default();
+    let bw_site_btn = gtk::Button::with_label("Site atual");
+    bw_site_btn.set_sensitive(!active_site_filter.is_empty());
+    bw_site_btn.set_tooltip_text(Some("Filtrar pelo site da aba aberta"));
+    bw_search_row.append(&bw_search);
+    bw_search_row.append(&bw_site_btn);
+    bw_box.append(&bw_search_row);
+
+    let bw_scroll = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    let bw_list = gtk::ListBox::new();
+    bw_list.add_css_class("boxed-list");
+    bw_list.set_selection_mode(gtk::SelectionMode::None);
+    bw_scroll.set_child(Some(&bw_list));
+    bw_box.append(&bw_scroll);
+
+    stack.add_titled(&bw_box, Some("bitwarden"), "Bitwarden");
+
+    // ==================== Aba 2: Cofre Local (KWallet) ====================
     let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
     content.set_margin_top(12);
     content.set_margin_bottom(12);
@@ -56,8 +119,324 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
     scroll.set_child(Some(&list_box));
     content.append(&scroll);
 
-    root.append(&content);
+    stack.add_titled(&content, Some("local"), "Cofre Local (KWallet)");
+
+    root.append(&stack);
     win.set_content(Some(&root));
+
+    let clear_secs_global = state.borrow().config.clipboard_clear_seconds;
+
+    let refresh_bitwarden: Rc<dyn Fn(&str)> = {
+        let bw_list = bw_list.clone();
+        let bw_status_label = bw_status_label.clone();
+        let bw_unlock_btn = bw_unlock_btn.clone();
+        let bw_lock_btn = bw_lock_btn.clone();
+        let bw_sync_btn = bw_sync_btn.clone();
+        let bw_mirror_btn = bw_mirror_btn.clone();
+        Rc::new(move |query: &str| {
+            while let Some(child) = bw_list.first_child() {
+                bw_list.remove(&child);
+            }
+            let st = bitwarden_status();
+            match st {
+                BitwardenStatus::NotInstalled => {
+                    bw_status_label.set_text("Cliente Bitwarden (`rbw`) ainda não está instalado neste PC.");
+                    bw_unlock_btn.set_sensitive(false);
+                    bw_lock_btn.set_sensitive(false);
+                    bw_sync_btn.set_sensitive(false);
+                    bw_mirror_btn.set_sensitive(false);
+
+                    let row1 = adw::ActionRow::builder()
+                        .title("1. Instalar o cliente Rust `rbw`")
+                        .subtitle("sudo pacman -S rbw")
+                        .build();
+                    let cp1 = gtk::Button::from_icon_name("edit-copy-symbolic");
+                    cp1.add_css_class("flat");
+                    cp1.set_tooltip_text(Some("Copiar comando"));
+                    cp1.connect_clicked(|b| b.clipboard().set_text("sudo pacman -S rbw"));
+                    row1.add_suffix(&cp1);
+
+                    let row2 = adw::ActionRow::builder()
+                        .title("2. Conectar na sua conta Bitwarden grátis")
+                        .subtitle("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login")
+                        .build();
+                    let cp2 = gtk::Button::from_icon_name("edit-copy-symbolic");
+                    cp2.add_css_class("flat");
+                    cp2.set_tooltip_text(Some("Copiar comando"));
+                    cp2.connect_clicked(|b| {
+                        b.clipboard().set_text("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login");
+                    });
+                    row2.add_suffix(&cp2);
+
+                    let row3 = adw::ActionRow::builder()
+                        .title("3. Reabrir este cofre")
+                        .subtitle("As mesmas senhas do celular, Firefox e PC aparecerão aqui automaticamente.")
+                        .build();
+                    bw_list.append(&row1);
+                    bw_list.append(&row2);
+                    bw_list.append(&row3);
+                }
+                BitwardenStatus::NotConfigured { backend, detail } => {
+                    bw_status_label.set_text(&format!(
+                        "{} detectado, mas ainda não conectado à sua conta. ({detail})",
+                        backend.label()
+                    ));
+                    bw_unlock_btn.set_sensitive(false);
+                    bw_lock_btn.set_sensitive(false);
+                    bw_sync_btn.set_sensitive(false);
+                    bw_mirror_btn.set_sensitive(false);
+
+                    let row = adw::ActionRow::builder()
+                        .title("Conectar conta Bitwarden no terminal (uma única vez)")
+                        .subtitle("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login")
+                        .build();
+                    let cp = gtk::Button::from_icon_name("edit-copy-symbolic");
+                    cp.add_css_class("flat");
+                    cp.connect_clicked(|b| {
+                        b.clipboard().set_text("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login");
+                    });
+                    row.add_suffix(&cp);
+                    bw_list.append(&row);
+                }
+                BitwardenStatus::Locked { backend } => {
+                    bw_status_label.set_text(&format!(
+                        "Bitwarden ({}) está bloqueado — clique em Desbloquear para acessar suas senhas.",
+                        backend.label()
+                    ));
+                    bw_unlock_btn.set_sensitive(true);
+                    bw_lock_btn.set_sensitive(false);
+                    bw_sync_btn.set_sensitive(false);
+                    bw_mirror_btn.set_sensitive(false);
+                    bw_list.append(
+                        &adw::ActionRow::builder()
+                            .title("Cofre bloqueado")
+                            .subtitle("A janela nativa de senha (pinentry) será aberta ao desbloquear.")
+                            .build(),
+                    );
+                }
+                BitwardenStatus::Unlocked { backend } => {
+                    bw_status_label.set_text(&format!(
+                        "Conectado via {} — carregando senhas...",
+                        backend.label()
+                    ));
+                    bw_unlock_btn.set_sensitive(false);
+                    bw_lock_btn.set_sensitive(true);
+                    bw_sync_btn.set_sensitive(true);
+                    bw_mirror_btn.set_sensitive(true);
+
+                    let q_owned = query.to_string();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(bitwarden_list(&q_owned));
+                    });
+
+                    let list_c = bw_list.clone();
+                    let status_c = bw_status_label.clone();
+                    gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                        match rx.try_recv() {
+                            Ok(Ok(entries)) => {
+                                while let Some(child) = list_c.first_child() {
+                                    list_c.remove(&child);
+                                }
+                                status_c.set_text(&format!(
+                                    "Bitwarden ({}) desbloqueado — {} itens encontrados",
+                                    backend.label(),
+                                    entries.len()
+                                ));
+                                if entries.is_empty() {
+                                    list_c.append(
+                                        &adw::ActionRow::builder()
+                                            .title("Nenhum item encontrado")
+                                            .subtitle("Tente outro filtro ou clique em Sincronizar.")
+                                            .build(),
+                                    );
+                                    return gtk::glib::ControlFlow::Break;
+                                }
+                                for entry in entries.into_iter().take(200) {
+                                    let subtitle = if entry.folder.is_empty() {
+                                        entry.username.clone()
+                                    } else {
+                                        format!("{} • {}", entry.username, entry.folder)
+                                    };
+                                    let row = adw::ActionRow::builder()
+                                        .title(&entry.name)
+                                        .subtitle(&subtitle)
+                                        .build();
+
+                                    let copy_user = gtk::Button::from_icon_name("avatar-default-symbolic");
+                                    copy_user.add_css_class("flat");
+                                    copy_user.set_tooltip_text(Some("Copiar usuário"));
+                                    let u = entry.username.clone();
+                                    copy_user.connect_clicked(move |btn| btn.clipboard().set_text(&u));
+
+                                    let copy_pw = gtk::Button::from_icon_name("dialog-password-symbolic");
+                                    copy_pw.add_css_class("flat");
+                                    copy_pw.set_tooltip_text(Some("Copiar senha do Bitwarden (limpeza automática)"));
+                                    let id = entry.id.clone();
+                                    let status_pw = status_c.clone();
+                                    copy_pw.connect_clicked(move |btn| {
+                                        let (ptx, prx) = std::sync::mpsc::channel();
+                                        let id_bg = id.clone();
+                                        std::thread::spawn(move || {
+                                            let _ = ptx.send(bitwarden_get_password(&id_bg));
+                                        });
+                                        let btn_cb = btn.clone();
+                                        let st_cb = status_pw.clone();
+                                        gtk::glib::timeout_add_local(
+                                            std::time::Duration::from_millis(60),
+                                            move || match prx.try_recv() {
+                                                Ok(Ok(pw)) => {
+                                                    copy_secret_with_auto_clear(
+                                                        &btn_cb,
+                                                        &pw,
+                                                        clear_secs_global,
+                                                    );
+                                                    st_cb.set_text(&format!(
+                                                        "Senha copiada (será limpa em {clear_secs_global}s)."
+                                                    ));
+                                                    gtk::glib::ControlFlow::Break
+                                                }
+                                                Ok(Err(err)) => {
+                                                    st_cb.set_text(&format!("Erro ao ler senha: {err}"));
+                                                    gtk::glib::ControlFlow::Break
+                                                }
+                                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                                    gtk::glib::ControlFlow::Continue
+                                                }
+                                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                                    gtk::glib::ControlFlow::Break
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    row.add_suffix(&copy_user);
+                                    row.add_suffix(&copy_pw);
+                                    list_c.append(&row);
+                                }
+                                gtk::glib::ControlFlow::Break
+                            }
+                            Ok(Err(err)) => {
+                                status_c.set_text(&format!("Erro ao listar Bitwarden: {err}"));
+                                gtk::glib::ControlFlow::Break
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
+                        }
+                    });
+                }
+            }
+        })
+    };
+
+    refresh_bitwarden("");
+
+    {
+        let rf = refresh_bitwarden.clone();
+        bw_search.connect_search_changed(move |e| rf(&e.text()));
+    }
+    {
+        let bw_search = bw_search.clone();
+        let site = active_site_filter.clone();
+        bw_site_btn.connect_clicked(move |_| {
+            bw_search.set_text(&site);
+        });
+    }
+    {
+        let rf = refresh_bitwarden.clone();
+        let bw_search = bw_search.clone();
+        let status_c = bw_status_label.clone();
+        bw_unlock_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            status_c.set_text("Abrindo desbloqueio do Bitwarden...");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(bitwarden_unlock());
+            });
+            let btn_c = btn.clone();
+            let rf_c = rf.clone();
+            let search_c = bw_search.clone();
+            let st_c = status_c.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+                match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        rf_c(&search_c.text());
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        st_c.set_text(&format!("Falha ao desbloquear: {err}"));
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                }
+            });
+        });
+    }
+    {
+        let rf = refresh_bitwarden.clone();
+        let bw_search = bw_search.clone();
+        bw_lock_btn.connect_clicked(move |_| {
+            let _ = bitwarden_lock();
+            rf(&bw_search.text());
+        });
+    }
+    {
+        let rf = refresh_bitwarden.clone();
+        let bw_search = bw_search.clone();
+        let status_c = bw_status_label.clone();
+        bw_sync_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            status_c.set_text("Sincronizando com a nuvem do Bitwarden...");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(bitwarden_sync());
+            });
+            let btn_c = btn.clone();
+            let rf_c = rf.clone();
+            let search_c = bw_search.clone();
+            let st_c = status_c.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
+                match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        btn_c.set_sensitive(true);
+                        rf_c(&search_c.text());
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        st_c.set_text(&format!("Falha ao sincronizar: {err}"));
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                }
+            });
+        });
+    }
+    {
+        let state_m = state.clone();
+        let status_c = bw_status_label.clone();
+        bw_mirror_btn.connect_clicked(move |_| {
+            let mut st = state_m.borrow_mut();
+            match st.ensure_vault() {
+                Ok(vault) => match import_bitwarden_into_local_vault(vault) {
+                    Ok((added, skipped)) => status_c.set_text(&format!(
+                        "Backup offline concluído: {added} credenciais copiadas ({skipped} ignoradas)."
+                    )),
+                    Err(err) => status_c.set_text(&format!("Erro ao copiar para cofre local: {err}")),
+                },
+                Err(err) => status_c.set_text(&format!("KWallet indisponível: {err}")),
+            }
+        });
+    }
 
     let populate: Rc<dyn Fn(&str)> = {
         let state = state.clone();
