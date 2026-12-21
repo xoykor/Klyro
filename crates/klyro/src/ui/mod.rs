@@ -412,9 +412,6 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     tabs_scroll.add_css_class("klyro-tabs-scroll");
     let tabs_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
     tabs_area.set_hexpand(true);
-    let tabs_top_spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    tabs_top_spacer.set_visible(false);
-    tabs_area.append(&tabs_top_spacer);
 
     let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
     tabs_box.set_hexpand(true);
@@ -424,21 +421,15 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     tabs_bottom_spacer.set_visible(false);
     tabs_area.append(&tabs_bottom_spacer);
 
-    let freeze_top_px = Rc::new(Cell::new(0i32));
     let freeze_bottom_px = Rc::new(Cell::new(0i32));
     let freeze_gen = Rc::new(Cell::new(0u64));
     let reset_tab_freeze: Rc<dyn Fn()> = {
-        let top_sp = tabs_top_spacer.clone();
         let bot_sp = tabs_bottom_spacer.clone();
-        let top_px = freeze_top_px.clone();
         let bot_px = freeze_bottom_px.clone();
         let fgen = freeze_gen.clone();
         Rc::new(move || {
             fgen.set(fgen.get().wrapping_add(1));
-            top_px.set(0);
             bot_px.set(0);
-            top_sp.set_size_request(-1, 0);
-            top_sp.set_visible(false);
             bot_sp.set_size_request(-1, 0);
             bot_sp.set_visible(false);
         })
@@ -778,16 +769,15 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         })
     };
 
-    // Fecha uma aba mantendo a posição vertical da aba atual congelada por 2s (facilita fechar várias em sequência).
+    // Fecha uma aba sem nunca empurrar a primeira aba (ou abas fixadas) para baixo.
+    // Usa apenas `tabs_bottom_spacer` por 2s para manter a altura rolável estável ao fechar várias abas em sequência.
     let close_tab_with_freeze: Rc<dyn Fn(TabId)> = {
         let state = state.clone();
         let cef_host = cef_host.clone();
         let viewport = viewport.clone();
         let tabs_scroll = tabs_scroll.clone();
         let tabs_box = tabs_box.clone();
-        let top_sp = tabs_top_spacer.clone();
         let bot_sp = tabs_bottom_spacer.clone();
-        let top_px = freeze_top_px.clone();
         let bot_px = freeze_bottom_px.clone();
         let fgen = freeze_gen.clone();
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
@@ -843,34 +833,29 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 ensure_active_tab_browser(&state, &mut host, &viewport);
             }
 
+            let mut next_scroll = prev_scroll;
             if prev_len > 1
                 && let (Some(c_idx), Some(a_idx)) = (closed_idx, prev_active_idx)
             {
-                if c_idx < a_idx || (c_idx == a_idx && c_idx == prev_len - 1) {
-                    let next = top_px.get() + row_stride;
-                    top_px.set(next);
-                    top_sp.set_size_request(-1, next);
-                    top_sp.set_visible(true);
-                } else {
-                    let next = bot_px.get() + row_stride;
-                    bot_px.set(next);
-                    bot_sp.set_size_request(-1, next);
-                    bot_sp.set_visible(true);
+                let next = bot_px.get() + row_stride;
+                bot_px.set(next);
+                bot_sp.set_size_request(-1, next);
+                bot_sp.set_visible(true);
+
+                // Se fechou uma aba acima da ativa enquanto estava rolado para baixo,
+                // compensa pelo scroll (nunca criando espaço vazio acima da 1ª aba/fixadas).
+                if c_idx < a_idx && prev_scroll > 0.0 {
+                    next_scroll = (prev_scroll - row_stride as f64).max(0.0);
                 }
 
                 let my_gen = fgen.get().wrapping_add(1);
                 fgen.set(my_gen);
-                let top_sp_r = top_sp.clone();
                 let bot_sp_r = bot_sp.clone();
-                let top_px_r = top_px.clone();
                 let bot_px_r = bot_px.clone();
                 let fgen_r = fgen.clone();
                 gtk::glib::timeout_add_local_once(Duration::from_secs(2), move || {
                     if fgen_r.get() == my_gen {
-                        top_px_r.set(0);
                         bot_px_r.set(0);
-                        top_sp_r.set_size_request(-1, 0);
-                        top_sp_r.set_visible(false);
                         bot_sp_r.set_size_request(-1, 0);
                         bot_sp_r.set_visible(false);
                     }
@@ -883,8 +868,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 if let Some(f) = ref_idle.borrow().as_ref() {
                     f();
                 }
-                if prev_scroll > 0.0 {
-                    scroll_idle.vadjustment().set_value(prev_scroll);
+                if next_scroll > 0.0 {
+                    scroll_idle.vadjustment().set_value(next_scroll);
                 }
             });
         })
