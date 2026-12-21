@@ -19,7 +19,8 @@ pub use adblock_engine::{AdblockEngine, DEFAULT_FILTER_LISTS};
 pub use bitwarden::{
     BitwardenBackend, BitwardenEntry, BitwardenSecret, BitwardenStatus, bitwarden_get_password,
     bitwarden_get_secret, bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync,
-    bitwarden_unlock, filter_query_for_url, import_bitwarden_into_local_vault,
+    bitwarden_unlock, bitwarden_unlock_with_password, filter_query_for_url,
+    import_bitwarden_into_local_vault,
 };
 pub use cef_flags::build_cef_switches;
 pub use config::{KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};

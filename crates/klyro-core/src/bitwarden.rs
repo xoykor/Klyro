@@ -17,10 +17,11 @@ pub enum BitwardenBackend {
 
 impl BitwardenBackend {
     pub fn detect() -> Self {
-        if has_binary("rbw") {
-            Self::Rbw
-        } else if has_binary("bw") {
+        // Prefere o CLI oficial `bw` (suporta Bitwarden EU, 2FA e OTP sem o bug 400 do rbw 1.15).
+        if has_binary("bw") {
             Self::Bw
+        } else if has_binary("rbw") {
+            Self::Rbw
         } else {
             Self::None
         }
@@ -72,6 +73,38 @@ fn has_binary(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+static BW_SESSION: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn bw_session_store() -> &'static std::sync::Mutex<Option<String>> {
+    BW_SESSION.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn current_bw_session() -> Option<String> {
+    if let Ok(g) = bw_session_store().lock()
+        && let Some(s) = g.as_ref()
+        && !s.is_empty()
+    {
+        return Some(s.clone());
+    }
+    std::env::var("BW_SESSION").ok().filter(|s| !s.is_empty())
+}
+
+fn set_bw_session(session: Option<String>) {
+    if let Ok(mut g) = bw_session_store().lock() {
+        *g = session;
+    }
+}
+
+fn bw_command() -> Command {
+    let mut cmd = Command::new("bw");
+    cmd.env("BW_NOINTERACTION", "true");
+    if let Some(sess) = current_bw_session() {
+        cmd.env("BW_SESSION", sess);
+    }
+    cmd
+}
+
 /// Verifica rapidamente o estado atual do cofre Bitwarden sem bloquear em prompts interativos.
 pub fn bitwarden_status() -> BitwardenStatus {
     let backend = BitwardenBackend::detect();
@@ -112,7 +145,7 @@ pub fn bitwarden_status() -> BitwardenStatus {
             BitwardenStatus::Locked { backend }
         }
         BitwardenBackend::Bw => {
-            let Ok(out) = Command::new("bw").arg("status").output() else {
+            let Ok(out) = bw_command().arg("status").output() else {
                 return BitwardenStatus::NotConfigured {
                     backend,
                     detail: "Falha ao executar bw status".into(),
@@ -127,14 +160,39 @@ pub fn bitwarden_status() -> BitwardenStatus {
                 Ok(st) if st.status == "locked" => BitwardenStatus::Locked { backend },
                 Ok(st) => BitwardenStatus::NotConfigured {
                     backend,
-                    detail: format!("Status bw: {}", st.status),
+                    detail: format!("Execute `bw login` no terminal (status: {})", st.status),
                 },
                 Err(_) => BitwardenStatus::NotConfigured {
                     backend,
-                    detail: "Resposta inválida de bw status".into(),
+                    detail: "Execute `bw login` no terminal".into(),
                 },
             }
         }
+    }
+}
+
+/// Desbloqueia o cofre oficial `bw` com a senha mestra (em memória apenas, nunca gravada em disco).
+pub fn bitwarden_unlock_with_password(password: &str) -> Result<()> {
+    match BitwardenBackend::detect() {
+        BitwardenBackend::Bw => {
+            let out = Command::new("bw")
+                .args(["unlock", "--raw", "--passwordenv", "KLYRO_BW_PW"])
+                .env("KLYRO_BW_PW", password)
+                .env("BW_NOINTERACTION", "true")
+                .output()
+                .context("Falha ao executar bw unlock")?;
+            if !out.status.success() {
+                bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            let session = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if session.is_empty() {
+                bail!("bw unlock não retornou uma chave de sessão.");
+            }
+            set_bw_session(Some(session));
+            Ok(())
+        }
+        BitwardenBackend::Rbw => bitwarden_unlock(),
+        BitwardenBackend::None => bail!("Instale o cliente `bw` ou `rbw`."),
     }
 }
 
@@ -164,7 +222,8 @@ pub fn bitwarden_lock() -> Result<()> {
             Ok(())
         }
         BitwardenBackend::Bw => {
-            let _ = Command::new("bw").arg("lock").output();
+            set_bw_session(None);
+            let _ = bw_command().arg("lock").output();
             Ok(())
         }
         BitwardenBackend::None => bail!("Bitwarden CLI não instalado."),
@@ -185,7 +244,7 @@ pub fn bitwarden_sync() -> Result<()> {
             Ok(())
         }
         BitwardenBackend::Bw => {
-            let out = Command::new("bw")
+            let out = bw_command()
                 .arg("sync")
                 .output()
                 .context("Falha ao executar bw sync")?;
@@ -212,7 +271,7 @@ pub fn bitwarden_list(query: &str) -> Result<Vec<BitwardenEntry>> {
             parse_rbw_list(&String::from_utf8_lossy(&out.stdout))
         }
         BitwardenBackend::Bw => {
-            let out = Command::new("bw")
+            let out = bw_command()
                 .args(["list", "items"])
                 .output()
                 .context("Falha ao executar bw list items")?;
@@ -252,7 +311,7 @@ pub fn bitwarden_get_password(id: &str) -> Result<String> {
             Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
         }
         BitwardenBackend::Bw => {
-            let out = Command::new("bw")
+            let out = bw_command()
                 .args(["get", "password", id])
                 .output()
                 .context("Falha ao executar bw get password")?;
@@ -279,7 +338,7 @@ pub fn bitwarden_get_secret(id: &str) -> Result<BitwardenSecret> {
             parse_rbw_raw_item(&out.stdout)
         }
         BitwardenBackend::Bw => {
-            let out = Command::new("bw")
+            let out = bw_command()
                 .args(["get", "item", id])
                 .output()
                 .context("Falha ao executar bw get item")?;

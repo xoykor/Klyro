@@ -2,10 +2,10 @@ use crate::platform::copy_secret_with_auto_clear;
 use crate::ui::state::SharedState;
 use adw::prelude::*;
 use klyro_core::{
-    BitwardenStatus, SearchEngine, ThemeMode, bitwarden_get_password, bitwarden_list,
-    bitwarden_lock, bitwarden_status, bitwarden_sync, bitwarden_unlock,
-    discover_firefox_profiles, filter_query_for_url, generate_password,
-    import_bitwarden_into_local_vault, import_bookmarks_from_profile,
+    BitwardenBackend, BitwardenStatus, SearchEngine, ThemeMode, bitwarden_get_password,
+    bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync, bitwarden_unlock,
+    bitwarden_unlock_with_password, discover_firefox_profiles, filter_query_for_url,
+    generate_password, import_bitwarden_into_local_vault, import_bookmarks_from_profile,
     import_history_from_profile, import_passwords_from_csv, import_passwords_from_profile,
 };
 use std::rc::Rc;
@@ -186,15 +186,17 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                     bw_sync_btn.set_sensitive(false);
                     bw_mirror_btn.set_sensitive(false);
 
+                    let cmd_hint = match backend {
+                        BitwardenBackend::Bw => "bw login",
+                        _ => "rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login",
+                    };
                     let row = adw::ActionRow::builder()
                         .title("Conectar conta Bitwarden no terminal (uma única vez)")
-                        .subtitle("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login")
+                        .subtitle(cmd_hint)
                         .build();
                     let cp = gtk::Button::from_icon_name("edit-copy-symbolic");
                     cp.add_css_class("flat");
-                    cp.connect_clicked(|b| {
-                        b.clipboard().set_text("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login");
-                    });
+                    cp.connect_clicked(move |b| b.clipboard().set_text(cmd_hint));
                     row.add_suffix(&cp);
                     bw_list.append(&row);
                 }
@@ -346,7 +348,94 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         let rf = refresh_bitwarden.clone();
         let bw_search = bw_search.clone();
         let status_c = bw_status_label.clone();
+        let win_parent = win.clone();
         bw_unlock_btn.connect_clicked(move |btn| {
+            if BitwardenBackend::detect() == BitwardenBackend::Bw {
+                let unlock_win = adw::Window::builder()
+                    .transient_for(&win_parent)
+                    .modal(true)
+                    .title("Desbloquear Bitwarden")
+                    .default_width(380)
+                    .default_height(170)
+                    .build();
+                let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                vbox.append(&adw::HeaderBar::new());
+                let form = gtk::Box::new(gtk::Orientation::Vertical, 10);
+                form.set_margin_top(12);
+                form.set_margin_bottom(12);
+                form.set_margin_start(14);
+                form.set_margin_end(14);
+                let pw_entry = gtk::PasswordEntry::builder()
+                    .show_peek_icon(true)
+                    .placeholder_text("Senha mestra do Bitwarden")
+                    .build();
+                let ok_btn = gtk::Button::with_label("Desbloquear");
+                ok_btn.add_css_class("suggested-action");
+                form.append(&gtk::Label::builder().label("A sessão fica apenas em memória (não é gravada em disco).").wrap(true).xalign(0.0).css_classes(["dim-label"]).build());
+                form.append(&pw_entry);
+                form.append(&ok_btn);
+                vbox.append(&form);
+                unlock_win.set_content(Some(&vbox));
+
+                let do_unlock: Rc<dyn Fn()> = {
+                    let pw_entry = pw_entry.clone();
+                    let rf_c = rf.clone();
+                    let search_c = bw_search.clone();
+                    let st_c = status_c.clone();
+                    let btn_c = btn.clone();
+                    let uw = unlock_win.clone();
+                    Rc::new(move || {
+                        let pw = pw_entry.text().to_string();
+                        if pw.is_empty() {
+                            return;
+                        }
+                        btn_c.set_sensitive(false);
+                        st_c.set_text("Desbloqueando Bitwarden...");
+                        uw.close();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(bitwarden_unlock_with_password(&pw));
+                        });
+                        let rf_done = rf_c.clone();
+                        let s_done = search_c.clone();
+                        let st_done = st_c.clone();
+                        let b_done = btn_c.clone();
+                        gtk::glib::timeout_add_local(
+                            std::time::Duration::from_millis(100),
+                            move || match rx.try_recv() {
+                                Ok(Ok(())) => {
+                                    rf_done(&s_done.text());
+                                    gtk::glib::ControlFlow::Break
+                                }
+                                Ok(Err(err)) => {
+                                    st_done.set_text(&format!("Falha ao desbloquear: {err}"));
+                                    b_done.set_sensitive(true);
+                                    gtk::glib::ControlFlow::Break
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    gtk::glib::ControlFlow::Continue
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    b_done.set_sensitive(true);
+                                    gtk::glib::ControlFlow::Break
+                                }
+                            },
+                        );
+                    })
+                };
+                {
+                    let f = do_unlock.clone();
+                    ok_btn.connect_clicked(move |_| f());
+                }
+                {
+                    let f = do_unlock;
+                    pw_entry.connect_activate(move |_| f());
+                }
+                unlock_win.present();
+                pw_entry.grab_focus();
+                return;
+            }
+
             btn.set_sensitive(false);
             status_c.set_text("Abrindo desbloqueio do Bitwarden...");
             let (tx, rx) = std::sync::mpsc::channel();
