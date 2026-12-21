@@ -1323,6 +1323,12 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 ac_list.remove(&c);
             }
             let q = raw_query.trim();
+            if q.chars().count() < 3 {
+                ac_items.borrow_mut().clear();
+                ac_selected.set(None);
+                ac_popover.popdown();
+                return;
+            }
             let mut suggestions = state.borrow().storage.suggest_urls(q, 7);
             if !q.is_empty() && !q.contains("://") {
                 let search_url = resolve_input(q, state.borrow().config.search_engine);
@@ -1507,8 +1513,6 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let cef_host = cef_host.clone();
         let viewport = viewport.clone();
         let ac_popover = ac_popover.clone();
-        let update_ac = update_autocomplete.clone();
-        let ue = url_entry.clone();
         let uf_enter = url_focused.clone();
         let uf_leave = url_focused.clone();
         let focus_ctrl = gtk::EventControllerFocus::new();
@@ -1516,7 +1520,6 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
             uf_enter.set(true);
             let gtk_xid = extract_xid(&viewport);
             cef_host.borrow().release_focus_to_gtk(gtk_xid);
-            update_ac(&ue.text());
         });
         focus_ctrl.connect_leave(move |_| {
             uf_leave.set(false);
