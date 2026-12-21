@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 const SIDEBAR_EXPANDED_WIDTH: i32 = 244;
-const SIDEBAR_RAIL_WIDTH: i32 = 46;
+const SIDEBAR_RAIL_WIDTH: i32 = 50;
 
 fn apply_css() {
     let provider = gtk::CssProvider::new();
@@ -547,7 +547,87 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         }
                     });
                     attach_context_menu(btn.upcast_ref(), tab_id);
-                    tabs_box.append(&btn);
+
+                    let overlay = gtk::Overlay::new();
+                    overlay.add_css_class("klyro-rail-tab-wrap");
+                    overlay.set_halign(gtk::Align::Center);
+                    overlay.set_child(Some(&btn));
+
+                    // Botão de fechar no canto superior esquerdo (aparece ao passar o mouse)
+                    let close_btn = gtk::Button::from_icon_name("window-close-symbolic");
+                    close_btn.add_css_class("klyro-tab-overlay-btn");
+                    close_btn.add_css_class("close");
+                    close_btn.set_halign(gtk::Align::Start);
+                    close_btn.set_valign(gtk::Align::Start);
+                    close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W)"));
+                    close_btn.set_visible(false);
+                    {
+                        let state_cl = state.clone();
+                        let host_cl = cef_host.clone();
+                        let ref_cl = rebuild_tabs_ref.clone();
+                        close_btn.connect_clicked(move |_| {
+                            {
+                                let mut st = state_cl.borrow_mut();
+                                st.tabs.close_tab(tab_id);
+                                if st.tabs.tabs().is_empty() {
+                                    let home = st.config.home_url.clone();
+                                    st.tabs.create_tab(home, false, false, true);
+                                }
+                                st.persist_session();
+                            }
+                            host_cl.borrow_mut().close_tab(tab_id);
+                            if let Some(f) = ref_cl.borrow().as_ref() {
+                                f();
+                            }
+                        });
+                    }
+                    overlay.add_overlay(&close_btn);
+
+                    // Botão de silenciar/reativar no canto inferior direito quando há áudio ou está mutada
+                    if tab.is_audible || tab.muted {
+                        let audio_icon = if tab.muted {
+                            "audio-volume-muted-symbolic"
+                        } else {
+                            "audio-volume-high-symbolic"
+                        };
+                        let audio_btn = gtk::Button::from_icon_name(audio_icon);
+                        audio_btn.add_css_class("klyro-tab-overlay-btn");
+                        audio_btn.add_css_class("audio");
+                        if tab.muted {
+                            audio_btn.add_css_class("muted");
+                        }
+                        audio_btn.set_halign(gtk::Align::End);
+                        audio_btn.set_valign(gtk::Align::End);
+                        audio_btn.set_tooltip_text(Some(if tab.muted {
+                            "Reativar som da aba"
+                        } else {
+                            "Silenciar aba"
+                        }));
+                        let state_au = state.clone();
+                        let host_au = cef_host.clone();
+                        let ref_au = rebuild_tabs_ref.clone();
+                        audio_btn.connect_clicked(move |_| {
+                            if let Some(muted) = state_au.borrow_mut().tabs.toggle_mute(tab_id) {
+                                host_au.borrow().set_audio_muted(tab_id, muted);
+                            }
+                            if let Some(f) = ref_au.borrow().as_ref() {
+                                f();
+                            }
+                        });
+                        overlay.add_overlay(&audio_btn);
+                    }
+
+                    // Revela o botão de fechar somente no hover (sem bloquear cliques no ícone)
+                    let motion = gtk::EventControllerMotion::new();
+                    {
+                        let cb_enter = close_btn.clone();
+                        motion.connect_enter(move |_, _, _| cb_enter.set_visible(true));
+                        let cb_leave = close_btn.clone();
+                        motion.connect_leave(move |_| cb_leave.set_visible(false));
+                    }
+                    overlay.add_controller(motion);
+
+                    tabs_box.append(&overlay);
                 }
                 refresh_viewport_info();
                 return;
@@ -590,12 +670,6 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     title_lbl.set_hexpand(true);
                     inner.append(&title_lbl);
 
-                    if tab.muted {
-                        let mute_lbl = gtk::Label::new(Some("🔇"));
-                        mute_lbl.add_css_class("klyro-tab-badge");
-                        inner.append(&mute_lbl);
-                    }
-
                     select_btn.set_child(Some(&inner));
 
                     let tab_id: TabId = tab.id;
@@ -622,9 +696,42 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     });
                     attach_context_menu(select_btn.upcast_ref(), tab_id);
 
+                    row.append(&select_btn);
+
+                    if tab.is_audible || tab.muted {
+                        let audio_icon = if tab.muted {
+                            "audio-volume-muted-symbolic"
+                        } else {
+                            "audio-volume-high-symbolic"
+                        };
+                        let audio_btn = gtk::Button::from_icon_name(audio_icon);
+                        audio_btn.add_css_class("flat");
+                        audio_btn.add_css_class("klyro-tab-audio-btn");
+                        if tab.muted {
+                            audio_btn.add_css_class("muted");
+                        }
+                        audio_btn.set_tooltip_text(Some(if tab.muted {
+                            "Reativar som da aba"
+                        } else {
+                            "Silenciar aba"
+                        }));
+                        let state_au = state.clone();
+                        let host_au = cef_host.clone();
+                        let ref_au = rebuild_tabs_ref.clone();
+                        audio_btn.connect_clicked(move |_| {
+                            if let Some(muted) = state_au.borrow_mut().tabs.toggle_mute(tab_id) {
+                                host_au.borrow().set_audio_muted(tab_id, muted);
+                            }
+                            if let Some(f) = ref_au.borrow().as_ref() {
+                                f();
+                            }
+                        });
+                        row.append(&audio_btn);
+                    }
+
                     let close_btn = gtk::Button::from_icon_name("window-close-symbolic");
                     close_btn.add_css_class("flat");
-                    close_btn.add_css_class("klyro-nav-btn");
+                    close_btn.add_css_class("klyro-tab-close-btn");
                     close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W)"));
                     let state_cl = state.clone();
                     let host_cl = cef_host.clone();
@@ -645,7 +752,6 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         }
                     });
 
-                    row.append(&select_btn);
                     row.append(&close_btn);
                     tabs_box.append(&row);
                 }
@@ -1347,6 +1453,15 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         let mut st = state.borrow_mut();
                         if let Some(tab) = st.tabs.get_mut(tab_id) {
                             tab.favicon_url = Some(icon_url);
+                            need_rebuild = true;
+                        }
+                    }
+                    BrowserEvent::AudioStateChanged { tab_id, is_audible } => {
+                        let mut st = state.borrow_mut();
+                        if let Some(tab) = st.tabs.get_mut(tab_id)
+                            && tab.is_audible != is_audible
+                        {
+                            tab.is_audible = is_audible;
                             need_rebuild = true;
                         }
                     }

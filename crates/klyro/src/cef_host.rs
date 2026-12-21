@@ -9,6 +9,7 @@ pub enum BrowserEvent {
     TitleChanged { tab_id: TabId, title: String },
     UrlChanged { tab_id: TabId, url: String },
     FaviconChanged { tab_id: TabId, icon_url: String },
+    AudioStateChanged { tab_id: TabId, is_audible: bool },
     LoadingChanged { tab_id: TabId, is_loading: bool, can_back: bool, can_forward: bool },
     BlockedCountChanged { tab_id: TabId, count: u64 },
     NewTabRequested { url: String },
@@ -204,6 +205,7 @@ mod backend {
         host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         active_tab: Arc<Mutex<Option<TabId>>>,
         viewport: Arc<Mutex<ViewportRect>>,
+        audible_sources: Arc<Mutex<std::collections::HashSet<String>>>,
         download_dir: PathBuf,
     }
 
@@ -351,6 +353,39 @@ mod backend {
                     }
                 }
             }
+            fn on_console_message(
+                &self,
+                _browser: Option<&mut Browser>,
+                _level: LogSeverity,
+                message: Option<&CefString>,
+                _source: Option<&CefString>,
+                _line: ::std::os::raw::c_int,
+            ) -> ::std::os::raw::c_int {
+                let Some(msg) = message else { return 0 };
+                let s = msg.to_string();
+                if let Some(rest) = s.strip_prefix("__klyro_audio:") {
+                    let mut parts = rest.splitn(2, '|');
+                    let state = parts.next().unwrap_or("");
+                    let frame_key = parts.next().unwrap_or("main").to_string();
+                    if let Ok(mut set) = self.shared.audible_sources.lock() {
+                        let was_audible = !set.is_empty();
+                        if state == "1" {
+                            set.insert(frame_key);
+                        } else {
+                            set.remove(&frame_key);
+                        }
+                        let is_audible = !set.is_empty();
+                        if is_audible != was_audible {
+                            let _ = self.shared.tx.send(BrowserEvent::AudioStateChanged {
+                                tab_id: self.shared.tab_id,
+                                is_audible,
+                            });
+                        }
+                    }
+                    return 1; // Oculta marcador interno do console da página
+                }
+                0
+            }
         }
     }
 
@@ -381,6 +416,17 @@ mod backend {
                 frame: Option<&mut Frame>,
                 _transition_type: TransitionType,
             ) {
+                if let Some(ref f) = frame
+                    && f.is_main() != 0
+                    && let Ok(mut set) = self.shared.audible_sources.lock()
+                    && !set.is_empty()
+                {
+                    set.clear();
+                    let _ = self.shared.tx.send(BrowserEvent::AudioStateChanged {
+                        tab_id: self.shared.tab_id,
+                        is_audible: false,
+                    });
+                }
                 inject_cosmetic_css(&self.shared.adblock, frame);
             }
 
@@ -390,9 +436,41 @@ mod backend {
                 frame: Option<&mut Frame>,
                 _http_status_code: ::std::os::raw::c_int,
             ) {
-                inject_cosmetic_css(&self.shared.adblock, frame);
+                let mut frame = frame;
+                inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
+                inject_audio_observer(frame);
             }
         }
+    }
+
+    fn inject_audio_observer(frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        let url = CefString::from(&frame.url()).to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        const AUDIO_JS: &str = r#"(()=>{
+if(window.__klyroAudioWatch){if(window.__klyroAudioCheck)window.__klyroAudioCheck();return;}
+window.__klyroAudioWatch=true;
+const id=(window.__klyroFrameId=Math.random().toString(36).slice(2));
+let last=null;
+const check=()=>{
+  const els=document.querySelectorAll('video,audio');
+  let audible=false;
+  for(const el of els){
+    if(!el.paused&&!el.ended&&!el.muted&&el.volume>0&&el.readyState>=2){audible=true;break;}
+  }
+  if(audible!==last){last=audible;console.debug('__klyro_audio:'+(audible?'1':'0')+'|'+id);}
+};
+window.__klyroAudioCheck=check;
+for(const ev of ['play','playing','pause','ended','volumechange','emptied','loadeddata']){
+  document.addEventListener(ev,check,true);
+}
+setTimeout(check,500);
+})();"#;
+        let code = CefString::from(AUDIO_JS);
+        let script_url = CefString::from("klyro://audio-observer");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
     fn inject_cosmetic_css(adblock: &AdblockEngine, frame: Option<&mut Frame>) {
@@ -648,6 +726,7 @@ mod backend {
                 host_windows: Arc::clone(&self.host_windows),
                 active_tab: Arc::clone(&self.active_tab),
                 viewport: Arc::clone(&self.viewport),
+                audible_sources: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 download_dir: self.download_dir.clone(),
             };
 
