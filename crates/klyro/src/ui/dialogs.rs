@@ -962,9 +962,12 @@ pub fn build_bookmarks_content(
                 return;
             }
             for item in items {
+                let title_esc = gtk::glib::markup_escape_text(&item.title);
+                let sub_esc =
+                    gtk::glib::markup_escape_text(&format!("{} • {}", item.folder, item.url));
                 let row = adw::ActionRow::builder()
-                    .title(&item.title)
-                    .subtitle(&format!("{} • {}", item.folder, item.url))
+                    .title(title_esc.as_str())
+                    .subtitle(sub_esc.as_str())
                     .activatable(true)
                     .build();
                 let url = item.url.clone();
@@ -1044,9 +1047,12 @@ pub fn build_history_content(
                 } else {
                     &item.title
                 };
+                let title_esc = gtk::glib::markup_escape_text(title);
+                let sub_esc =
+                    gtk::glib::markup_escape_text(&format!("{} ({}x)", item.url, item.visit_count));
                 let row = adw::ActionRow::builder()
-                    .title(title)
-                    .subtitle(&format!("{} ({}x)", item.url, item.visit_count))
+                    .title(title_esc.as_str())
+                    .subtitle(sub_esc.as_str())
                     .activatable(true)
                     .build();
                 let url = item.url.clone();
@@ -1129,9 +1135,15 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
                 return;
             }
             for item in items {
+                let title_esc = gtk::glib::markup_escape_text(&item.file_path);
+                let sub_esc = gtk::glib::markup_escape_text(&format!(
+                    "{} — {}",
+                    item.status.label(),
+                    item.url
+                ));
                 let row = adw::ActionRow::builder()
-                    .title(&item.file_path)
-                    .subtitle(&format!("{} — {}", item.status.label(), item.url))
+                    .title(title_esc.as_str())
+                    .subtitle(sub_esc.as_str())
                     .build();
                 list.append(&row);
             }
