@@ -13,6 +13,8 @@ LINK_DIR="$HOME/cef_build"
 BRANCH="8127"
 CHECKOUT="8900448"
 
+export PATH="$HOME/.local/bin:$PATH"
+
 if [[ ! -d "/run/media/x/500 gb" ]]; then
     echo "Erro: HD de 500 GB não está montado em /run/media/x/500 gb" >&2
     exit 1
