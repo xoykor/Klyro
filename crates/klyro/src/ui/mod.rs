@@ -343,10 +343,14 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     let tabs_scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::External)
         .propagate_natural_width(false)
         .build();
+    tabs_scroll.add_css_class("klyro-tabs-scroll");
     let tabs_area = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    tabs_area.set_hexpand(true);
     let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    tabs_box.set_hexpand(true);
     tabs_area.append(&tabs_box);
 
     let new_tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -365,7 +369,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     let rail_new_tab_btn = gtk::Button::with_label("+");
     rail_new_tab_btn.add_css_class("flat");
     rail_new_tab_btn.add_css_class("klyro-rail-tab");
-    rail_new_tab_btn.set_halign(gtk::Align::Center);
+    rail_new_tab_btn.set_hexpand(true);
+    rail_new_tab_btn.set_halign(gtk::Align::Fill);
     rail_new_tab_btn.set_tooltip_text(Some("Nova aba (Ctrl+T)"));
     tabs_area.append(&rail_new_tab_btn);
 
@@ -636,7 +641,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     let btn = gtk::Button::new();
                     btn.add_css_class("flat");
                     btn.add_css_class("klyro-rail-tab");
-                    btn.set_halign(gtk::Align::Center);
+                    btn.set_hexpand(true);
+                    btn.set_halign(gtk::Align::Fill);
                     let icon = build_tab_icon_widget(tab, &favicons, px(20, ui_scale));
                     btn.set_child(Some(&icon));
                     let mut tip = tab.display_title().to_string();
@@ -688,7 +694,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
 
                     let overlay = gtk::Overlay::new();
                     overlay.add_css_class("klyro-rail-tab-wrap");
-                    overlay.set_halign(gtk::Align::Center);
+                    overlay.set_hexpand(true);
+                    overlay.set_halign(gtk::Align::Fill);
                     overlay.set_child(Some(&btn));
 
                     // Botão de fechar no canto superior esquerdo (aparece ao passar o mouse)
