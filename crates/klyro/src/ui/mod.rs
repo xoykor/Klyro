@@ -98,6 +98,25 @@ fn apply_css(ui_scale: f64) {
     }
 }
 
+/// Garante que a aba atualmente ativa possua uma instância CEF criada e visível.
+/// Essencial após fechar abas quando o foco cai em uma aba restaurada/hibernada ou recém-criada.
+pub(crate) fn ensure_active_tab_browser(
+    state: &SharedState,
+    host: &mut CefHost,
+    viewport: &gtk::Box,
+) {
+    let active = state
+        .borrow()
+        .tabs
+        .active_tab()
+        .map(|t| (t.id, t.url.clone(), t.incognito));
+    if let Some((id, url, incog)) = active {
+        let xid = extract_xid(viewport);
+        host.ensure_browser(id, &url, incog, xid);
+        host.set_active_tab(id);
+    }
+}
+
 pub fn apply_theme(mode: ThemeMode) {
     let manager = adw::StyleManager::default();
     match mode {
@@ -646,6 +665,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     {
                         let state_cl = state.clone();
                         let host_cl = cef_host.clone();
+                        let vp_cl = vp_rebuild.clone();
                         let ref_cl = rebuild_tabs_ref.clone();
                         close_btn.connect_clicked(move |_| {
                             {
@@ -657,7 +677,11 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                                 }
                                 st.persist_session();
                             }
-                            host_cl.borrow_mut().close_tab(tab_id);
+                            {
+                                let mut host = host_cl.borrow_mut();
+                                host.close_tab(tab_id);
+                                ensure_active_tab_browser(&state_cl, &mut host, &vp_cl);
+                            }
                             if let Some(f) = ref_cl.borrow().as_ref() {
                                 f();
                             }
@@ -817,6 +841,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W)"));
                     let state_cl = state.clone();
                     let host_cl = cef_host.clone();
+                    let vp_cl = vp_rebuild.clone();
                     let ref_cl = rebuild_tabs_ref.clone();
                     close_btn.connect_clicked(move |_| {
                         {
@@ -828,7 +853,11 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             }
                             st.persist_session();
                         }
-                        host_cl.borrow_mut().close_tab(tab_id);
+                        {
+                            let mut host = host_cl.borrow_mut();
+                            host.close_tab(tab_id);
+                            ensure_active_tab_browser(&state_cl, &mut host, &vp_cl);
+                        }
                         if let Some(f) = ref_cl.borrow().as_ref() {
                             f();
                         }
@@ -1431,7 +1460,9 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         id
                     };
                     if let Some(id) = closed {
-                        cef_host.borrow_mut().close_tab(id);
+                        let mut h = cef_host.borrow_mut();
+                        h.close_tab(id);
+                        ensure_active_tab_browser(&state, &mut h, &viewport);
                     }
                     rebuild();
                     gtk::glib::Propagation::Stop

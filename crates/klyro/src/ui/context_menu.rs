@@ -321,6 +321,7 @@ pub fn show_tab_context_menu(
     {
         let st = state.clone();
         let host = cef_host.clone();
+        let vp = viewport.clone();
         let rb = rebuild_tabs.clone();
         add_item(
             &menu,
@@ -337,7 +338,11 @@ pub fn show_tab_context_menu(
                     }
                     s.persist_session();
                 }
-                host.borrow_mut().close_tab(tab_id);
+                {
+                    let mut h = host.borrow_mut();
+                    h.close_tab(tab_id);
+                    super::ensure_active_tab_browser(&st, &mut h, &vp);
+                }
                 rb();
             }),
         );
@@ -345,6 +350,7 @@ pub fn show_tab_context_menu(
     {
         let st = state.clone();
         let host = cef_host.clone();
+        let vp = viewport.clone();
         let rb = rebuild_tabs.clone();
         let label = format!("Fechar abas duplicadas ({dup_count})");
         add_item(
@@ -363,6 +369,7 @@ pub fn show_tab_context_menu(
                 for id in ids {
                     h.close_tab(id);
                 }
+                super::ensure_active_tab_browser(&st, &mut h, &vp);
                 drop(h);
                 rb();
             }),
@@ -371,6 +378,7 @@ pub fn show_tab_context_menu(
     {
         let st = state.clone();
         let host = cef_host.clone();
+        let vp = viewport.clone();
         let rb = rebuild_tabs.clone();
         add_item(
             &menu,
@@ -388,6 +396,7 @@ pub fn show_tab_context_menu(
                 for id in ids {
                     h.close_tab(id);
                 }
+                super::ensure_active_tab_browser(&st, &mut h, &vp);
                 drop(h);
                 rb();
             }),
@@ -396,6 +405,7 @@ pub fn show_tab_context_menu(
     {
         let st = state.clone();
         let host = cef_host.clone();
+        let vp = viewport.clone();
         let rb = rebuild_tabs.clone();
         add_item(
             &menu,
@@ -413,6 +423,7 @@ pub fn show_tab_context_menu(
                 for id in ids {
                     h.close_tab(id);
                 }
+                super::ensure_active_tab_browser(&st, &mut h, &vp);
                 drop(h);
                 rb();
             }),
