@@ -112,8 +112,13 @@ pub(crate) fn ensure_active_tab_browser(
         .map(|t| (t.id, t.url.clone(), t.incognito));
     if let Some((id, url, incog)) = active {
         let xid = extract_xid(viewport);
-        host.ensure_browser(id, &url, incog, xid);
-        host.set_active_tab(id);
+        if url.is_empty() || url == "about:blank" {
+            host.set_active_tab(id);
+            host.release_focus_to_gtk(xid);
+        } else {
+            host.ensure_browser(id, &url, incog, xid);
+            host.set_active_tab(id);
+        }
     }
 }
 
@@ -522,7 +527,11 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 shield_btn.add_css_class(if paused { "paused" } else { "active" });
 
                 if host.status.cef_active {
-                    status_info_label.set_text(&format!("Carregando {}...", tab.url));
+                    if tab.url.is_empty() || tab.url == "about:blank" {
+                        status_info_label.set_text("");
+                    } else {
+                        status_info_label.set_text(&format!("Carregando {}...", tab.url));
+                    }
                 } else {
                     status_info_label.set_text(&format!(
                         "Shell nativo Klyro pronto (cofre KWallet, importador Firefox, adblock-rust).\nExecute ./scripts/setup-cef.sh para ativar o Chromium em {}.",
@@ -640,8 +649,13 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         if let Some((url, incog)) = url_opt {
                             let xid = extract_xid(&vp_sel);
                             let mut host = host_sel.borrow_mut();
-                            host.ensure_browser(tab_id, &url, incog, xid);
-                            host.set_active_tab(tab_id);
+                            if url.is_empty() || url == "about:blank" {
+                                host.set_active_tab(tab_id);
+                                host.release_focus_to_gtk(xid);
+                            } else {
+                                host.ensure_browser(tab_id, &url, incog, xid);
+                                host.set_active_tab(tab_id);
+                            }
                         }
                         if let Some(f) = ref_sel.borrow().as_ref() {
                             f();
@@ -793,8 +807,13 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         if let Some((url, incog)) = url_opt {
                             let xid = extract_xid(&vp_sel);
                             let mut host = host_sel.borrow_mut();
-                            host.ensure_browser(tab_id, &url, incog, xid);
-                            host.set_active_tab(tab_id);
+                            if url.is_empty() || url == "about:blank" {
+                                host.set_active_tab(tab_id);
+                                host.release_focus_to_gtk(xid);
+                            } else {
+                                host.ensure_browser(tab_id, &url, incog, xid);
+                                host.set_active_tab(tab_id);
+                            }
                         }
                         if let Some(f) = ref_sel.borrow().as_ref() {
                             f();
@@ -1170,26 +1189,35 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 (id, url)
             };
             let xid = extract_xid(&viewport);
-            let mut host = cef_host.borrow_mut();
-            host.ensure_browser(id, &url, incognito, xid);
-            host.set_active_tab(id);
-            host.release_focus_to_gtk(xid);
-            drop(host);
+            let is_blank = url.is_empty() || url == "about:blank";
+            {
+                let mut host = cef_host.borrow_mut();
+                if !is_blank {
+                    host.ensure_browser(id, &url, incognito, xid);
+                }
+                host.set_active_tab(id);
+                host.release_focus_to_gtk(xid);
+            }
             rebuild_tabs();
             suppress_ac.set(true);
+            if is_blank {
+                url_entry.set_text("");
+            }
             url_entry.grab_focus();
             url_entry.select_region(0, -1);
             suppress_ac.set(false);
-            let host_later = cef_host.clone();
-            let vp_later = viewport.clone();
-            let ue_later = url_entry.clone();
-            gtk::glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                host_later
-                    .borrow()
-                    .release_focus_to_gtk(extract_xid(&vp_later));
-                ue_later.grab_focus();
-                ue_later.select_region(0, -1);
-            });
+            if !is_blank {
+                let host_later = cef_host.clone();
+                let vp_later = viewport.clone();
+                let ue_later = url_entry.clone();
+                gtk::glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    host_later
+                        .borrow()
+                        .release_focus_to_gtk(extract_xid(&vp_later));
+                    ue_later.grab_focus();
+                    ue_later.select_region(0, -1);
+                });
+            }
         })
     };
 
@@ -1764,17 +1792,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let sync_bounds = sync_viewport_bounds.clone();
         gtk::glib::idle_add_local_once(move || {
             sync_bounds();
-            let active = state
-                .borrow()
-                .tabs
-                .active_tab()
-                .map(|t| (t.id, t.url.clone(), t.incognito));
-            if let Some((id, url, incog)) = active {
-                let xid = extract_xid(&viewport);
-                let mut host = cef_host.borrow_mut();
-                host.ensure_browser(id, &url, incog, xid);
-                host.set_active_tab(id);
-            }
+            let mut host = cef_host.borrow_mut();
+            ensure_active_tab_browser(&state, &mut host, &viewport);
         });
     }
 }

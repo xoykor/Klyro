@@ -211,6 +211,7 @@ mod backend {
         audible_sources: Arc<Mutex<std::collections::HashSet<String>>>,
         force_dark_web: bool,
         block_youtube_shorts: Arc<AtomicBool>,
+        gtk_holds_focus: Arc<AtomicBool>,
         download_dir: PathBuf,
     }
 
@@ -261,6 +262,9 @@ mod backend {
                     }
                     x11::set_window_visible(display, xid, is_active);
                     host.was_hidden(i32::from(!is_active));
+                    if self.shared.gtk_holds_focus.load(Ordering::Relaxed) {
+                        host.set_focus(0);
+                    }
                 }
             }
 
@@ -1048,6 +1052,31 @@ setTimeout(check,500);
         }
     }
 
+    wrap_focus_handler! {
+        struct KlyroFocus {
+            shared: TabShared,
+        }
+
+        impl FocusHandler {
+            fn on_set_focus(
+                &self,
+                _browser: Option<&mut Browser>,
+                source: FocusSource,
+            ) -> ::std::os::raw::c_int {
+                if source == FocusSource::NAVIGATION
+                    && self.shared.gtk_holds_focus.load(Ordering::Relaxed)
+                {
+                    // Impede que o Chromium recém-criado/navegado roube foco X11 enquanto a barra de endereço ou um diálogo GTK está ativo.
+                    return 1;
+                }
+                if source == FocusSource::SYSTEM {
+                    self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
+                }
+                0
+            }
+        }
+    }
+
     wrap_client! {
         struct KlyroClient {
             life_span: LifeSpanHandler,
@@ -1057,6 +1086,7 @@ setTimeout(check,500);
             download: DownloadHandler,
             context_menu: ContextMenuHandler,
             keyboard: KeyboardHandler,
+            focus: FocusHandler,
         }
 
         impl Client {
@@ -1081,6 +1111,9 @@ setTimeout(check,500);
             fn keyboard_handler(&self) -> Option<KeyboardHandler> {
                 Some(self.keyboard.clone())
             }
+            fn focus_handler(&self) -> Option<FocusHandler> {
+                Some(self.focus.clone())
+            }
         }
     }
 
@@ -1092,6 +1125,7 @@ setTimeout(check,500);
         pub viewport: Arc<Mutex<ViewportRect>>,
         pub force_dark_web: bool,
         pub block_youtube_shorts: Arc<AtomicBool>,
+        pub gtk_holds_focus: Arc<AtomicBool>,
         pub download_dir: PathBuf,
         pub incognito_ctx: Option<RequestContext>,
     }
@@ -1114,6 +1148,7 @@ setTimeout(check,500);
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
                 force_dark_web: config.force_dark_web,
                 block_youtube_shorts: Arc::new(AtomicBool::new(config.block_youtube_shorts)),
+                gtk_holds_focus: Arc::new(AtomicBool::new(false)),
                 download_dir: config.resolved_download_dir(),
                 incognito_ctx,
             };
@@ -1198,6 +1233,7 @@ setTimeout(check,500);
                 audible_sources: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 force_dark_web: self.force_dark_web,
                 block_youtube_shorts: Arc::clone(&self.block_youtube_shorts),
+                gtk_holds_focus: Arc::clone(&self.gtk_holds_focus),
                 download_dir: self.download_dir.clone(),
             };
 
@@ -1208,7 +1244,8 @@ setTimeout(check,500);
                 KlyroRequest::new(shared.clone()),
                 KlyroDownload::new(shared.clone()),
                 KlyroContextMenu::new(shared.clone()),
-                KlyroKeyboard::new(shared),
+                KlyroKeyboard::new(shared.clone()),
+                KlyroFocus::new(shared),
             );
             let url_cef = CefString::from(url);
             let mut ctx = if incognito {
@@ -1547,6 +1584,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplBrowserHost};
+            use std::sync::atomic::Ordering;
+            self.real.gtk_holds_focus.store(true, Ordering::Relaxed);
             if let Ok(map) = self.real.browsers.lock() {
                 for browser in map.values() {
                     if let Some(host) = browser.host() {
@@ -1566,6 +1605,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplBrowserHost};
+            use std::sync::atomic::Ordering;
+            self.real.gtk_holds_focus.store(false, Ordering::Relaxed);
             if let Ok(map) = self.real.browsers.lock()
                 && let Some(browser) = map.get(&tab_id)
                 && let Some(host) = browser.host()

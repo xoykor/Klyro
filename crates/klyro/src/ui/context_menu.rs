@@ -105,7 +105,9 @@ pub fn show_tab_context_menu(
                 };
                 let xid = extract_xid(&vp);
                 let mut h = host.borrow_mut();
-                h.ensure_browser(id, &home, false, xid);
+                if !home.is_empty() && home != "about:blank" {
+                    h.ensure_browser(id, &home, false, xid);
+                }
                 h.set_active_tab(id);
                 h.release_focus_to_gtk(xid);
                 drop(h);
@@ -132,7 +134,6 @@ pub fn show_tab_context_menu(
                     .create_tab_after(tab_id, "about:blank".into(), true, true);
                 let xid = extract_xid(&vp);
                 let mut h = host.borrow_mut();
-                h.ensure_browser(id, "about:blank", true, xid);
                 h.set_active_tab(id);
                 h.release_focus_to_gtk(xid);
                 drop(h);
