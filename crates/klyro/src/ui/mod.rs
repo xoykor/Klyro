@@ -135,9 +135,6 @@ fn tab_monogram(tab: &TabEntry) -> String {
     if tab.incognito {
         return "◈".to_string();
     }
-    if tab.hibernated {
-        return "☾".to_string();
-    }
     if tab.url.is_empty() || tab.url == "about:blank" {
         return "+".to_string();
     }
@@ -161,7 +158,6 @@ fn build_tab_icon_widget(
     pixel_size: i32,
 ) -> gtk::Widget {
     if !tab.incognito
-        && !tab.hibernated
         && let Some(tex) = favicons
             .borrow_mut()
             .get_or_fetch(&tab.url, tab.favicon_url.as_deref())
@@ -169,10 +165,16 @@ fn build_tab_icon_widget(
         let img = gtk::Image::from_paintable(Some(&tex));
         img.set_pixel_size(pixel_size);
         img.add_css_class("klyro-favicon");
+        if tab.hibernated {
+            img.add_css_class("hibernated");
+        }
         return img.upcast();
     }
     let badge = gtk::Label::new(Some(&tab_monogram(tab)));
     badge.add_css_class("klyro-tab-badge");
+    if tab.hibernated {
+        badge.add_css_class("hibernated");
+    }
     badge.upcast()
 }
 

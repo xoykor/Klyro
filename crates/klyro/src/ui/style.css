@@ -118,7 +118,13 @@
 }
 
 .klyro-tab-row.hibernated {
-    opacity: 0.6;
+    opacity: 0.65;
+}
+
+.klyro-favicon.hibernated,
+.klyro-tab-badge.hibernated {
+    filter: grayscale(100%);
+    opacity: 0.48;
 }
 
 .klyro-tab-row.incognito.active {
