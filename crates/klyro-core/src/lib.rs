@@ -32,7 +32,8 @@ pub use firefox_import::{
     run_firefox_logins_helper_from_stdin,
 };
 pub use storage::{
-    BookmarkEntry, DownloadEntry, DownloadStatus, HistoryEntry, SessionTab, Storage, UrlSuggestion,
+    BookmarkEntry, DownloadEntry, DownloadStatus, HistoryClearRange, HistoryEntry, SessionTab,
+    Storage, UrlSuggestion,
 };
 pub use tabs::{TabEntry, TabId, TabManager};
 pub use url_bar::{extract_host, extract_origin, resolve_input};

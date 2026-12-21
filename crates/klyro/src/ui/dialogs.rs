@@ -2,12 +2,13 @@ use crate::platform::copy_secret_with_auto_clear;
 use crate::ui::state::SharedState;
 use adw::prelude::*;
 use klyro_core::{
-    BitwardenBackend, BitwardenStatus, SearchEngine, ThemeMode, bitwarden_get_password,
-    bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync, bitwarden_unlock,
-    bitwarden_unlock_with_password, discover_firefox_profiles, filter_query_for_url,
-    generate_password, import_bitwarden_into_local_vault, import_bookmarks_from_profile,
-    import_entries_into_bitwarden, import_history_from_profile, import_passwords_from_csv,
-    import_passwords_from_profile_isolated, read_passwords_from_profile_isolated,
+    BitwardenBackend, BitwardenStatus, HistoryClearRange, SearchEngine, ThemeMode,
+    bitwarden_get_password, bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync,
+    bitwarden_unlock, bitwarden_unlock_with_password, discover_firefox_profiles,
+    filter_query_for_url, generate_password, import_bitwarden_into_local_vault,
+    import_bookmarks_from_profile, import_entries_into_bitwarden, import_history_from_profile,
+    import_passwords_from_csv, import_passwords_from_profile_isolated,
+    read_passwords_from_profile_isolated,
 };
 use std::rc::Rc;
 
@@ -997,6 +998,95 @@ pub fn build_bookmarks_content(
     (bm_box.upcast(), refresh)
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn clear_dir_files_since(
+    dir: &std::path::Path,
+    cutoff: Option<std::time::SystemTime>,
+    removed: &mut usize,
+    freed: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            clear_dir_files_since(&path, cutoff, removed, freed);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        if let Some(limit) = cutoff {
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified < limit {
+                continue;
+            }
+        }
+        let len = meta.len();
+        if std::fs::remove_file(&path).is_ok() {
+            *removed += 1;
+            *freed += len;
+        }
+    }
+}
+
+/// Remove apenas arquivos de cache (CEF/GPU/Service Worker/favicons) preservando cookies, logins e sessão.
+fn clear_browser_cache(cache_dir: &std::path::Path, range: HistoryClearRange) -> (usize, u64) {
+    let cutoff = match range {
+        HistoryClearRange::LastHour => {
+            std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600))
+        }
+        HistoryClearRange::LastWeek => {
+            std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(7 * 86_400))
+        }
+        HistoryClearRange::AllTime => None,
+    };
+
+    let cef = cache_dir.join("cef-cache");
+    let def = cef.join("Default");
+    let targets = [
+        def.join("Cache"),
+        def.join("Code Cache"),
+        def.join("GPUCache"),
+        def.join("DawnGraphiteCache"),
+        def.join("DawnWebGPUCache"),
+        def.join("Service Worker").join("CacheStorage"),
+        def.join("Service Worker").join("ScriptCache"),
+        cef.join("GPUPersistentCache"),
+        cache_dir.join("favicons"),
+    ];
+
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for dir in targets {
+        if dir.is_dir() {
+            clear_dir_files_since(&dir, cutoff, &mut removed, &mut freed);
+        }
+    }
+    (removed, freed)
+}
+
 /// Constrói o conteúdo da sub-aba **Histórico** (reutilizável na aba interna e em diálogos).
 pub fn build_history_content(
     state: SharedState,
@@ -1009,23 +1099,59 @@ pub fn build_history_content(
     hist_box.set_margin_start(14);
     hist_box.set_margin_end(14);
 
-    let hist_top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let hist_search = gtk::SearchEntry::builder()
         .placeholder_text("Buscar histórico...")
         .hexpand(true)
         .build();
+
+    let clean_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let range_lbl = gtk::Label::new(Some("Período:"));
+    range_lbl.add_css_class("dim-label");
+    let range_model = gtk::StringList::new(&["Última hora", "Última semana", "Desde o início"]);
+    let range_dropdown = gtk::DropDown::new(Some(range_model), gtk::Expression::NONE);
+    range_dropdown.set_selected(0);
+
+    let clear_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    clear_spacer.set_hexpand(true);
+
+    let clear_cache_btn = gtk::Button::with_label("Limpar cache");
+    clear_cache_btn.set_tooltip_text(Some(
+        "Remove arquivos de cache e favicons do período selecionado (mantém cookies e logins)",
+    ));
     let clear_hist_btn = gtk::Button::with_label("Limpar histórico");
     clear_hist_btn.add_css_class("destructive-action");
-    hist_top.append(&hist_search);
-    hist_top.append(&clear_hist_btn);
+    clear_hist_btn.set_tooltip_text(Some("Apaga o histórico de navegação do período selecionado"));
+
+    clean_bar.append(&range_lbl);
+    clean_bar.append(&range_dropdown);
+    clean_bar.append(&clear_spacer);
+    clean_bar.append(&clear_cache_btn);
+    clean_bar.append(&clear_hist_btn);
+
+    let feedback_lbl = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["dim-label"])
+        .build();
 
     let hist_scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
     let hist_list = gtk::ListBox::new();
     hist_list.add_css_class("boxed-list");
     hist_list.set_selection_mode(gtk::SelectionMode::None);
     hist_scroll.set_child(Some(&hist_list));
-    hist_box.append(&hist_top);
+    hist_box.append(&hist_search);
+    hist_box.append(&clean_bar);
+    hist_box.append(&feedback_lbl);
     hist_box.append(&hist_scroll);
+
+    let selected_range = |dd: &gtk::DropDown| -> HistoryClearRange {
+        match dd.selected() {
+            0 => HistoryClearRange::LastHour,
+            1 => HistoryClearRange::LastWeek,
+            _ => HistoryClearRange::AllTime,
+        }
+    };
 
     let fill_history: Rc<dyn Fn(&str)> = {
         let state = state.clone();
@@ -1077,9 +1203,66 @@ pub fn build_history_content(
     {
         let state = state.clone();
         let f = fill_history.clone();
+        let s = hist_search.clone();
+        let dd = range_dropdown.clone();
+        let fb = feedback_lbl.clone();
         clear_hist_btn.connect_clicked(move |_| {
-            let _ = state.borrow().storage.clear_history();
-            f("");
+            let range = selected_range(&dd);
+            match state.borrow().storage.clear_history_range(range) {
+                Ok(n) => {
+                    fb.set_text(&format!(
+                        "Histórico limpo ({}): {n} entrada(s) removida(s).",
+                        range.label()
+                    ));
+                    fb.set_visible(true);
+                }
+                Err(err) => {
+                    fb.set_text(&format!("Falha ao limpar histórico: {err}"));
+                    fb.set_visible(true);
+                }
+            }
+            f(&s.text());
+        });
+    }
+    {
+        let state = state.clone();
+        let dd = range_dropdown.clone();
+        let fb = feedback_lbl.clone();
+        clear_cache_btn.connect_clicked(move |btn| {
+            let range = selected_range(&dd);
+            let cache_dir = state.borrow().paths.cache_dir.clone();
+            btn.set_sensitive(false);
+            fb.set_text(&format!("Limpando cache ({})...", range.label()));
+            fb.set_visible(true);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(clear_browser_cache(&cache_dir, range));
+            });
+
+            let btn_c = btn.clone();
+            let fb_c = fb.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                match rx.try_recv() {
+                    Ok((removed, freed)) => {
+                        btn_c.set_sensitive(true);
+                        fb_c.set_text(&format!(
+                            "Cache limpo ({}): {removed} arquivo(s), {} liberado(s). Cookies e logins foram mantidos.",
+                            range.label(),
+                            format_bytes(freed)
+                        ));
+                        fb_c.set_visible(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        gtk::glib::ControlFlow::Continue
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                }
+            });
         });
     }
     let refresh: Rc<dyn Fn()> = {

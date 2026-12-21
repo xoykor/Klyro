@@ -70,6 +70,31 @@ pub struct DownloadEntry {
     pub started_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryClearRange {
+    LastHour,
+    LastWeek,
+    AllTime,
+}
+
+impl HistoryClearRange {
+    pub fn cutoff_ts(self, now_ts: i64) -> Option<i64> {
+        match self {
+            Self::LastHour => Some(now_ts - 3600),
+            Self::LastWeek => Some(now_ts - 7 * 86_400),
+            Self::AllTime => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LastHour => "da última hora",
+            Self::LastWeek => "da última semana",
+            Self::AllTime => "desde o início",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct UrlSuggestion {
     pub url: String,
@@ -285,9 +310,21 @@ impl Storage {
     }
 
     pub fn clear_history(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM history", [])?;
+        let _ = self.clear_history_range(HistoryClearRange::AllTime)?;
         Ok(())
+    }
+
+    /// Remove entradas do histórico dentro do intervalo escolhido e retorna quantas foram apagadas.
+    pub fn clear_history_range(&self, range: HistoryClearRange) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = match range.cutoff_ts(Self::now_ts()) {
+            Some(cutoff) => conn.execute(
+                "DELETE FROM history WHERE last_visit >= ?1",
+                params![cutoff],
+            )?,
+            None => conn.execute("DELETE FROM history", [])?,
+        };
+        Ok(deleted)
     }
 
     /// Sugere URLs para o preenchimento automático da barra de endereço combinando
@@ -510,5 +547,40 @@ mod tests {
         let restored = storage.load_session().unwrap();
         assert_eq!(restored.len(), 1);
         assert!(restored[0].pinned);
+    }
+
+    #[test]
+    fn clears_history_by_time_range() {
+        let storage = Storage::open_in_memory().unwrap();
+        let now = Storage::now_ts();
+        storage
+            .import_history_item("https://a.example", "Recent", 1, now - 300)
+            .unwrap();
+        storage
+            .import_history_item("https://b.example", "Three days ago", 1, now - 3 * 86_400)
+            .unwrap();
+        storage
+            .import_history_item("https://c.example", "Month ago", 1, now - 30 * 86_400)
+            .unwrap();
+
+        assert_eq!(
+            storage.clear_history_range(HistoryClearRange::LastHour).unwrap(),
+            1
+        );
+        assert_eq!(storage.list_history("", 10).unwrap().len(), 2);
+
+        assert_eq!(
+            storage.clear_history_range(HistoryClearRange::LastWeek).unwrap(),
+            1
+        );
+        let left = storage.list_history("", 10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].url, "https://c.example");
+
+        assert_eq!(
+            storage.clear_history_range(HistoryClearRange::AllTime).unwrap(),
+            1
+        );
+        assert!(storage.list_history("", 10).unwrap().is_empty());
     }
 }
