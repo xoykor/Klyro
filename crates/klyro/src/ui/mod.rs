@@ -18,9 +18,77 @@ use std::time::Duration;
 const SIDEBAR_EXPANDED_WIDTH: i32 = 244;
 const SIDEBAR_RAIL_WIDTH: i32 = 50;
 
-fn apply_css() {
+/// Detecta o fator de escala fracionário do sistema (ex.: KDE Plasma Xft.dpi=144 -> 1.5×).
+fn detect_ui_scale() -> f64 {
+    if let Some(settings) = gtk::Settings::default() {
+        let raw_dpi = settings.gtk_xft_dpi();
+        if raw_dpi > 0 {
+            let dpi = raw_dpi as f64 / 1024.0;
+            return (dpi / 96.0).clamp(1.0, 2.5);
+        }
+    }
+    1.0
+}
+
+fn px(base: i32, scale: f64) -> i32 {
+    (base as f64 * scale).round() as i32
+}
+
+/// Escala medidas `px` do CSS (mantendo bordas de `1px` nítidas) para acompanhar o DPI do sistema.
+fn scale_css(raw: &str, scale: f64) -> String {
+    if (scale - 1.0).abs() < 0.03 {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"px" {
+                let next_is_ident = i + 2 < bytes.len()
+                    && (bytes[i + 2].is_ascii_alphanumeric() || bytes[i + 2] == b'-');
+                let num_str = &raw[start..i];
+                if !next_is_ident && let Ok(v) = num_str.parse::<f64>() {
+                    if v > 1.0 && v < 500.0 {
+                        let scaled = (v * scale * 10.0).round() / 10.0;
+                        if (scaled - scaled.round()).abs() < 0.05 {
+                            out.push_str(&format!("{}px", scaled.round() as i32));
+                        } else {
+                            out.push_str(&format!("{scaled}px"));
+                        }
+                    } else {
+                        out.push_str(num_str);
+                        out.push_str("px");
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_str(&raw[start..i]);
+        } else {
+            out.push(raw[i..].chars().next().unwrap());
+            i += raw[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    out
+}
+
+fn apply_css(ui_scale: f64) {
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(include_str!("style.css"));
+    let mut css = scale_css(include_str!("style.css"), ui_scale);
+    if ui_scale > 1.03 {
+        let icon_px = px(16, ui_scale);
+        let ctrl_icon_px = px(14, ui_scale);
+        css.push_str(&format!(
+            "\n.klyro-nav-btn image, .klyro-bottom-bar button image, .klyro-url-box button image {{ -gtk-icon-size: {icon_px}px; }}\n.klyro-headerbar windowcontrols button image {{ -gtk-icon-size: {ctrl_icon_px}px; }}\n"
+        ));
+    }
+    provider.load_from_string(&css);
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -86,7 +154,9 @@ fn build_tab_icon_widget(
 
 /// Constrói a janela principal híbrida do Klyro (barra de título + autocomplete + favicons + menu contextual).
 pub fn build_window(app: &adw::Application, app_state: AppState) {
-    apply_css();
+    let ui_scale = detect_ui_scale();
+    tracing::info!("Escala de interface detectada: {ui_scale:.2}x");
+    apply_css(ui_scale);
     apply_theme(app_state.config.theme);
 
     let cache_dir = app_state.paths.cache_dir.clone();
@@ -158,8 +228,8 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
 
     // Barra de endereço com largura máxima travada (nunca estica a janela)
     let url_clamp = adw::Clamp::builder()
-        .maximum_size(760)
-        .tightening_threshold(320)
+        .maximum_size(px(760, ui_scale))
+        .tightening_threshold(px(320, ui_scale))
         .unit(adw::LengthUnit::Px)
         .build();
     url_clamp.set_hexpand(true);
@@ -218,6 +288,13 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     devtools_btn.add_css_class("klyro-nav-btn");
     devtools_btn.set_tooltip_text(Some("DevTools (F12)"));
 
+    let zoom_btn = gtk::Button::with_label("100%");
+    zoom_btn.add_css_class("flat");
+    zoom_btn.add_css_class("klyro-status-pill");
+    zoom_btn.set_tooltip_text(Some("Zoom da página — clique para voltar a 100% (Ctrl+0)"));
+    zoom_btn.set_visible(false);
+    zoom_btn.set_margin_end(4);
+
     let adblock_pill = gtk::Label::new(Some("0 blq"));
     adblock_pill.add_css_class("klyro-status-pill");
     adblock_pill.set_tooltip_text(Some("Requisições bloqueadas nesta sessão pelo adblock-rust"));
@@ -225,6 +302,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
 
     header.pack_end(&devtools_btn);
     header.pack_end(&adblock_pill);
+    header.pack_end(&zoom_btn);
     root.append(&header);
 
     // ==================== Corpo Principal: Sidebar Retrátil | Viewport CEF ====================
@@ -333,14 +411,14 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         Rc::new(move |collapsed: bool| {
             if collapsed {
                 sidebar.add_css_class("rail");
-                sidebar.set_size_request(SIDEBAR_RAIL_WIDTH, -1);
+                sidebar.set_size_request(px(SIDEBAR_RAIL_WIDTH, ui_scale), -1);
                 new_tab_row.set_visible(false);
                 rail_new_tab_btn.set_visible(true);
                 bottom_bar.set_orientation(gtk::Orientation::Vertical);
                 bottom_bar.set_halign(gtk::Align::Center);
             } else {
                 sidebar.remove_css_class("rail");
-                sidebar.set_size_request(SIDEBAR_EXPANDED_WIDTH, -1);
+                sidebar.set_size_request(px(SIDEBAR_EXPANDED_WIDTH, ui_scale), -1);
                 new_tab_row.set_visible(true);
                 rail_new_tab_btn.set_visible(false);
                 bottom_bar.set_orientation(gtk::Orientation::Horizontal);
@@ -504,7 +582,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     btn.add_css_class("flat");
                     btn.add_css_class("klyro-rail-tab");
                     btn.set_halign(gtk::Align::Center);
-                    let icon = build_tab_icon_widget(tab, &favicons, 20);
+                    let icon = build_tab_icon_widget(tab, &favicons, px(20, ui_scale));
                     btn.set_child(Some(&icon));
                     let mut tip = tab.display_title().to_string();
                     if tab.muted {
@@ -660,7 +738,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     select_btn.set_hexpand(true);
                     let inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 
-                    let icon = build_tab_icon_widget(tab, &favicons, 16);
+                    let icon = build_tab_icon_widget(tab, &favicons, px(16, ui_scale));
                     inner.append(&icon);
 
                     let title_lbl = gtk::Label::new(Some(tab.display_title()));
@@ -1125,6 +1203,19 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     {
         let state = state.clone();
         let host = cef_host.clone();
+        let zoom_btn_c = zoom_btn.clone();
+        zoom_btn.connect_clicked(move |_| {
+            if let Some(id) = state.borrow().tabs.active_id()
+                && let Some(p) = host.borrow().zoom_reset(id)
+            {
+                zoom_btn_c.set_label(&format!("{p}%"));
+                zoom_btn_c.set_visible(p != 100);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let host = cef_host.clone();
         devtools_btn.connect_clicked(move |_| {
             if let Some(id) = state.borrow().tabs.active_id() {
                 host.borrow().open_devtools(id);
@@ -1252,11 +1343,43 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let win = window.clone();
         let nav = navigate_active.clone();
         let refresh = refresh_viewport_info.clone();
+        let zoom_btn = zoom_btn.clone();
 
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
             let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
             match (ctrl, shift, key) {
+                (true, _, gtk::gdk::Key::plus)
+                | (true, _, gtk::gdk::Key::equal)
+                | (true, _, gtk::gdk::Key::KP_Add) => {
+                    if let Some(id) = state.borrow().tabs.active_id()
+                        && let Some(p) = cef_host.borrow().zoom_delta(id, 1)
+                    {
+                        zoom_btn.set_label(&format!("{p}%"));
+                        zoom_btn.set_visible(p != 100);
+                    }
+                    gtk::glib::Propagation::Stop
+                }
+                (true, _, gtk::gdk::Key::minus)
+                | (true, _, gtk::gdk::Key::underscore)
+                | (true, _, gtk::gdk::Key::KP_Subtract) => {
+                    if let Some(id) = state.borrow().tabs.active_id()
+                        && let Some(p) = cef_host.borrow().zoom_delta(id, -1)
+                    {
+                        zoom_btn.set_label(&format!("{p}%"));
+                        zoom_btn.set_visible(p != 100);
+                    }
+                    gtk::glib::Propagation::Stop
+                }
+                (true, false, gtk::gdk::Key::_0) | (true, false, gtk::gdk::Key::KP_0) => {
+                    if let Some(id) = state.borrow().tabs.active_id()
+                        && let Some(p) = cef_host.borrow().zoom_reset(id)
+                    {
+                        zoom_btn.set_label(&format!("{p}%"));
+                        zoom_btn.set_visible(false);
+                    }
+                    gtk::glib::Propagation::Stop
+                }
                 (true, false, gtk::gdk::Key::l) | (true, false, gtk::gdk::Key::L) => {
                     grab_url(true);
                     gtk::glib::Propagation::Stop
@@ -1463,6 +1586,12 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         {
                             tab.is_audible = is_audible;
                             need_rebuild = true;
+                        }
+                    }
+                    BrowserEvent::ZoomChanged { tab_id, percent } => {
+                        if state.borrow().tabs.active_id() == Some(tab_id) {
+                            zoom_btn.set_label(&format!("{percent}%"));
+                            zoom_btn.set_visible(percent != 100);
                         }
                     }
                     BrowserEvent::LoadingChanged {

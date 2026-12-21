@@ -10,6 +10,7 @@ pub enum BrowserEvent {
     UrlChanged { tab_id: TabId, url: String },
     FaviconChanged { tab_id: TabId, icon_url: String },
     AudioStateChanged { tab_id: TabId, is_audible: bool },
+    ZoomChanged { tab_id: TabId, percent: u32 },
     LoadingChanged { tab_id: TabId, is_loading: bool, can_back: bool, can_forward: bool },
     BlockedCountChanged { tab_id: TabId, count: u64 },
     NewTabRequested { url: String, incognito: bool, activate: bool },
@@ -847,6 +848,85 @@ setTimeout(check,500);
         }
     }
 
+    const ZOOM_STEPS: &[f64] = &[
+        0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+    ];
+
+    pub fn apply_zoom_delta(browser: &Browser, delta: i32) -> Option<u32> {
+        let host = browser.host()?;
+        let cur_factor = 1.2_f64.powf(host.zoom_level());
+        // Encontra o índice mais próximo do zoom atual.
+        let mut closest_idx = 5usize; // 1.0
+        let mut best_diff = f64::MAX;
+        for (i, &f) in ZOOM_STEPS.iter().enumerate() {
+            let diff = (f - cur_factor).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                closest_idx = i;
+            }
+        }
+        let target_idx = if delta > 0 {
+            (closest_idx + 1).min(ZOOM_STEPS.len() - 1)
+        } else {
+            closest_idx.saturating_sub(1)
+        };
+        let target_factor = ZOOM_STEPS[target_idx];
+        let level = if (target_factor - 1.0).abs() < 0.001 {
+            0.0
+        } else {
+            target_factor.log(1.2)
+        };
+        host.set_zoom_level(level);
+        Some((target_factor * 100.0).round() as u32)
+    }
+
+    pub fn apply_zoom_reset(browser: &Browser) -> Option<u32> {
+        let host = browser.host()?;
+        host.set_zoom_level(0.0);
+        Some(100)
+    }
+
+    wrap_keyboard_handler! {
+        struct KlyroKeyboard {
+            shared: TabShared,
+        }
+
+        impl KeyboardHandler {
+            fn on_pre_key_event(
+                &self,
+                browser: Option<&mut Browser>,
+                event: Option<&KeyEvent>,
+                _os_event: Option<&mut sys::XEvent>,
+                _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
+            ) -> ::std::os::raw::c_int {
+                let (Some(browser), Some(ev)) = (browser, event) else {
+                    return 0;
+                };
+                if ev.type_ != KeyEventType::RAWKEYDOWN {
+                    return 0;
+                }
+                const CTRL_DOWN: u32 = 4; // CEF_EVENTFLAG_CONTROL_DOWN
+                const ALT_DOWN: u32 = 8; // CEF_EVENTFLAG_ALT_DOWN
+                if (ev.modifiers & CTRL_DOWN) == 0 || (ev.modifiers & ALT_DOWN) != 0 {
+                    return 0;
+                }
+                let percent = match ev.windows_key_code {
+                    0xBB | 0x6B => apply_zoom_delta(browser, 1),  // Ctrl + / = / Numpad +
+                    0xBD | 0x6D => apply_zoom_delta(browser, -1), // Ctrl - / Numpad -
+                    0x30 | 0x60 => apply_zoom_reset(browser),     // Ctrl 0 / Numpad 0
+                    _ => return 0,
+                };
+                if let Some(p) = percent {
+                    let _ = self.shared.tx.send(BrowserEvent::ZoomChanged {
+                        tab_id: self.shared.tab_id,
+                        percent: p,
+                    });
+                }
+                1
+            }
+        }
+    }
+
     wrap_client! {
         struct KlyroClient {
             life_span: LifeSpanHandler,
@@ -855,6 +935,7 @@ setTimeout(check,500);
             request: RequestHandler,
             download: DownloadHandler,
             context_menu: ContextMenuHandler,
+            keyboard: KeyboardHandler,
         }
 
         impl Client {
@@ -875,6 +956,9 @@ setTimeout(check,500);
             }
             fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
                 Some(self.context_menu.clone())
+            }
+            fn keyboard_handler(&self) -> Option<KeyboardHandler> {
+                Some(self.keyboard.clone())
             }
         }
     }
@@ -985,7 +1069,8 @@ setTimeout(check,500);
                 KlyroLoad::new(shared.clone()),
                 KlyroRequest::new(shared.clone()),
                 KlyroDownload::new(shared.clone()),
-                KlyroContextMenu::new(shared),
+                KlyroContextMenu::new(shared.clone()),
+                KlyroKeyboard::new(shared),
             );
             let url_cef = CefString::from(url);
             let mut ctx = if incognito {
@@ -1266,6 +1351,40 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         self.real.apply_color_scheme(mode);
         let _ = mode;
+    }
+
+    pub fn zoom_delta(&self, tab_id: TabId, delta: i32) -> Option<u32> {
+        #[cfg(feature = "cef-backend")]
+        {
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+            {
+                return backend::apply_zoom_delta(browser, delta);
+            }
+            return None;
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            let _ = (tab_id, delta);
+            None
+        }
+    }
+
+    pub fn zoom_reset(&self, tab_id: TabId) -> Option<u32> {
+        #[cfg(feature = "cef-backend")]
+        {
+            if let Ok(map) = self.real.browsers.lock()
+                && let Some(browser) = map.get(&tab_id)
+            {
+                return backend::apply_zoom_reset(browser);
+            }
+            return None;
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            let _ = tab_id;
+            None
+        }
     }
 
     /// Libera o foco de teclado do Chromium filho e devolve o foco X11 para a janela GTK4 pai.
