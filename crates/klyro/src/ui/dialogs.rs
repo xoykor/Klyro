@@ -7,7 +7,7 @@ use klyro_core::{
     bitwarden_unlock_with_password, discover_firefox_profiles, filter_query_for_url,
     generate_password, import_bitwarden_into_local_vault, import_bookmarks_from_profile,
     import_entries_into_bitwarden, import_history_from_profile, import_passwords_from_csv,
-    import_passwords_from_profile, read_passwords_from_profile,
+    import_passwords_from_profile_isolated, read_passwords_from_profile_isolated,
 };
 use std::rc::Rc;
 
@@ -539,7 +539,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
             ));
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let res = read_passwords_from_profile(&profile.path, None)
+                let res = read_passwords_from_profile_isolated(&profile.path, None)
                     .and_then(|entries| import_entries_into_bitwarden(&entries));
                 let _ = tx.send(res);
             });
@@ -850,7 +850,7 @@ pub fn show_firefox_import_dialog(parent: &adw::ApplicationWindow, state: Shared
 
             if chk_passwords.is_active() && profile.has_logins {
                 match st.ensure_vault() {
-                    Ok(vault) => match import_passwords_from_profile(vault, &profile.path, pw_opt) {
+                    Ok(vault) => match import_passwords_from_profile_isolated(vault, &profile.path, pw_opt) {
                         Ok((added, skipped)) => lines.push(format!(
                             "Senhas: {added} importadas, {skipped} duplicadas/ignoradas."
                         )),

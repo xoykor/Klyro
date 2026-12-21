@@ -7,7 +7,14 @@ use rusqlite::Connection;
 use serde::Deserialize;
 use std::ffi::{CStr, CString, c_char, c_int, c_uchar, c_uint, c_void};
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zeroize::Zeroizing;
+
+/// Flag interna usada para executar a leitura `libnss3` do Firefox em subprocesso isolado,
+/// evitando colisão com o `TrustStoreNSS` global do CEF/Chromium.
+pub const HELPER_FLAG_READ_FF_LOGINS: &str = "--klyro-read-ff-logins";
 
 /// Perfil do Firefox descoberto em `~/.mozilla/firefox`.
 #[derive(Debug, Clone)]
@@ -127,9 +134,23 @@ struct SecItem {
     len: c_uint,
 }
 
+/// Importa senhas DIRETAMENTE do perfil do Firefox (`logins.json` + `key4.db`) usando `libnss3.so`
+/// em um subprocesso isolado (seguro para chamar dentro de um processo com CEF/Chromium ativo).
+pub fn import_passwords_from_profile_isolated(
+    vault: &mut PasswordVault,
+    profile_dir: &Path,
+    primary_password: Option<&str>,
+) -> Result<(usize, usize)> {
+    let decrypted = read_passwords_from_profile_isolated(profile_dir, primary_password)?;
+    vault.merge_batch(decrypted)
+}
+
 /// Importa senhas DIRETAMENTE do perfil do Firefox (`logins.json` + `key4.db`) usando `libnss3.so`.
 /// Funciona mesmo se o Firefox estiver aberto (copia os arquivos para um diretório temporário)
 /// e suporta perfis protegidos por senha principal.
+///
+/// ATENÇÃO: não chame diretamente em um processo que já inicializou CEF/Chromium — prefira
+/// [`import_passwords_from_profile_isolated`] para evitar `SIGSEGV` no `TrustStoreNSS`.
 pub fn import_passwords_from_profile(
     vault: &mut PasswordVault,
     profile_dir: &Path,
@@ -139,8 +160,88 @@ pub fn import_passwords_from_profile(
     vault.merge_batch(decrypted)
 }
 
+/// Executa [`read_passwords_from_profile`] em um subprocesso isolado do próprio executável
+/// (`--klyro-read-ff-logins`), garantindo que `NSS_Init`/`NSS_Shutdown` nunca interfiram no
+/// estado global de `libnss3.so` usado pelo `net::TrustStoreNSS` do CEF/Chromium.
+pub fn read_passwords_from_profile_isolated(
+    profile_dir: &Path,
+    primary_password: Option<&str>,
+) -> Result<Vec<(String, String, String)>> {
+    let exe = std::env::current_exe()
+        .context("Não foi possível localizar o executável do Klyro para o helper NSS")?;
+    let mut child = Command::new(exe)
+        .arg(HELPER_FLAG_READ_FF_LOGINS)
+        .arg(profile_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Falha ao iniciar subprocesso isolado para leitura do Firefox")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(pw) = primary_password
+            && !pw.is_empty()
+        {
+            let _ = stdin.write_all(pw.as_bytes());
+        }
+        // Fecha stdin imediatamente para sinalizar EOF ao subprocesso.
+    }
+
+    let output = child
+        .wait_with_output()
+        .context("Falha ao aguardar subprocesso de leitura do Firefox")?;
+    let stdout = Zeroizing::new(output.stdout);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            return Err(anyhow!("{stderr}"));
+        }
+        return Err(anyhow!(
+            "Subprocesso NSS encerrou com status {}",
+            output.status
+        ));
+    }
+
+    serde_json::from_slice(&stdout)
+        .context("Falha ao interpretar resposta JSON do subprocesso de leitura do Firefox")
+}
+
+/// Ponto de entrada do subprocesso interno (`--klyro-read-ff-logins <profile_dir>`).
+/// Lê a senha principal opcional via `stdin`, grava o JSON em `stdout` e retorna o exit code.
+pub fn run_firefox_logins_helper_from_stdin(profile_dir: &Path) -> i32 {
+    let mut pw_buf = Zeroizing::new(String::new());
+    let _ = std::io::stdin().read_to_string(&mut pw_buf);
+    let pw_opt = (!pw_buf.is_empty()).then_some(pw_buf.as_str());
+
+    let entries = match read_passwords_from_profile(profile_dir, pw_opt) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("{err:#}");
+            return 1;
+        }
+    };
+
+    let json = match serde_json::to_string(&entries) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            eprintln!("Falha ao serializar credenciais: {err}");
+            return 1;
+        }
+    };
+
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(json.as_bytes()).is_err() || stdout.flush().is_err() {
+        return 1;
+    }
+    0
+}
+
 /// Lê e descriptografa senhas de um perfil local do Firefox via `libnss3` (em memória,
 /// usando cópia temporária `0700` para funcionar mesmo com o Firefox aberto).
+///
+/// ATENÇÃO: não chame diretamente em um processo que já inicializou CEF/Chromium — prefira
+/// [`read_passwords_from_profile_isolated`].
 pub fn read_passwords_from_profile(
     profile_dir: &Path,
     primary_password: Option<&str>,
@@ -407,5 +508,14 @@ mod tests {
 
         let _ = fs::remove_file(&csv_path);
         let _ = fs::remove_file(&vault_path);
+    }
+
+    #[test]
+    fn read_passwords_errors_cleanly_for_missing_profile() {
+        let res = read_passwords_from_profile(
+            Path::new("/tmp/klyro_nonexistent_ff_profile_test"),
+            None,
+        );
+        assert!(res.is_err());
     }
 }

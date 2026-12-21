@@ -25,9 +25,11 @@ pub use bitwarden::{
 pub use cef_flags::build_cef_switches;
 pub use config::{KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};
 pub use firefox_import::{
-    FirefoxImportSummary, FirefoxProfile, discover_firefox_profiles,
+    FirefoxImportSummary, FirefoxProfile, HELPER_FLAG_READ_FF_LOGINS, discover_firefox_profiles,
     import_bookmarks_from_profile, import_history_from_profile, import_passwords_from_csv,
-    import_passwords_from_profile, read_passwords_from_profile,
+    import_passwords_from_profile, import_passwords_from_profile_isolated,
+    read_passwords_from_profile, read_passwords_from_profile_isolated,
+    run_firefox_logins_helper_from_stdin,
 };
 pub use storage::{
     BookmarkEntry, DownloadEntry, DownloadStatus, HistoryEntry, SessionTab, Storage, UrlSuggestion,

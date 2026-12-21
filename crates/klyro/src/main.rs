@@ -6,6 +6,21 @@ use adw::prelude::*;
 use ui::state::AppState;
 
 fn main() {
+    // Subprocesso isolado para ler logins.json/key4.db via libnss3.so sem tocar no TrustStoreNSS do CEF.
+    let mut raw_args = std::env::args().skip(1);
+    if raw_args.next().as_deref() == Some(klyro_core::HELPER_FLAG_READ_FF_LOGINS) {
+        let Some(profile_dir) = raw_args.next() else {
+            eprintln!(
+                "Uso interno: {} <profile_dir>",
+                klyro_core::HELPER_FLAG_READ_FF_LOGINS
+            );
+            std::process::exit(2);
+        };
+        std::process::exit(klyro_core::run_firefox_logins_helper_from_stdin(
+            std::path::Path::new(&profile_dir),
+        ));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
