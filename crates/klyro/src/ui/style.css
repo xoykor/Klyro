@@ -152,8 +152,8 @@
 }
 
 .klyro-tab-overlay-btn {
-    min-width: 16px;
-    min-height: 16px;
+    min-width: 18px;
+    min-height: 18px;
     padding: 0;
     border-radius: 999px;
     background-color: rgba(24, 24, 27, 0.92);
@@ -164,6 +164,18 @@
 
 .klyro-tab-overlay-btn > image {
     -gtk-icon-size: 10px;
+}
+
+.klyro-tab-overlay-btn.close {
+    margin: 1px;
+    opacity: 0;
+    transition: opacity 90ms ease, background-color 120ms ease;
+}
+
+.klyro-rail-tab-wrap:hover .klyro-tab-overlay-btn.close,
+.klyro-tab-overlay-btn.close:hover,
+.klyro-tab-overlay-btn.close:active {
+    opacity: 1;
 }
 
 .klyro-tab-overlay-btn.close:hover {

@@ -622,7 +622,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
             let pinned: Vec<_> = tabs_snapshot.iter().filter(|t| t.pinned).collect();
             let normal: Vec<_> = tabs_snapshot.iter().filter(|t| !t.pinned).collect();
 
-            let attach_context_menu = |widget: &gtk::Widget, tab_id: TabId| {
+            let attach_tab_gestures = |widget: &gtk::Widget, tab_id: TabId| {
                 let gesture = gtk::GestureClick::builder().button(3).build();
                 let st_m = state.clone();
                 let host_m = cef_host.clone();
@@ -644,6 +644,36 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     }
                 });
                 widget.add_controller(gesture);
+
+                // Clique do meio fecha a aba imediatamente (estilo Firefox/Chrome).
+                let mid = gtk::GestureClick::builder().button(2).build();
+                let st_mc = state.clone();
+                let host_mc = cef_host.clone();
+                let vp_mc = vp_rebuild.clone();
+                let ref_mc = rebuild_tabs_ref.clone();
+                mid.connect_released(move |_, _, _, _| {
+                    {
+                        let mut st = st_mc.borrow_mut();
+                        st.tabs.close_tab(tab_id);
+                        if st.tabs.tabs().is_empty() {
+                            let home = st.config.home_url.clone();
+                            st.tabs.create_tab(home, false, false, true);
+                        }
+                        st.persist_session();
+                    }
+                    {
+                        let mut host = host_mc.borrow_mut();
+                        host.close_tab(tab_id);
+                        ensure_active_tab_browser(&st_mc, &mut host, &vp_mc);
+                    }
+                    let ref_idle = ref_mc.clone();
+                    gtk::glib::idle_add_local_once(move || {
+                        if let Some(f) = ref_idle.borrow().as_ref() {
+                            f();
+                        }
+                    });
+                });
+                widget.add_controller(mid);
             };
 
             if collapsed {
@@ -700,7 +730,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             f();
                         }
                     });
-                    attach_context_menu(btn.upcast_ref(), tab_id);
+                    attach_tab_gestures(btn.upcast_ref(), tab_id);
 
                     let overlay = gtk::Overlay::new();
                     overlay.add_css_class("klyro-rail-tab-wrap");
@@ -708,14 +738,15 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     overlay.set_halign(gtk::Align::Fill);
                     overlay.set_child(Some(&btn));
 
-                    // Botão de fechar no canto superior esquerdo (aparece ao passar o mouse)
+                    // Botão de fechar no canto superior esquerdo (revelado via CSS :hover para não
+                    // cancelar o clique nem sumir ao fechar várias abas em sequência).
                     let close_btn = gtk::Button::from_icon_name("window-close-symbolic");
                     close_btn.add_css_class("klyro-tab-overlay-btn");
                     close_btn.add_css_class("close");
+                    close_btn.set_can_focus(false);
                     close_btn.set_halign(gtk::Align::Start);
                     close_btn.set_valign(gtk::Align::Start);
-                    close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W)"));
-                    close_btn.set_visible(false);
+                    close_btn.set_tooltip_text(Some("Fechar aba (Ctrl+W ou clique do meio)"));
                     {
                         let state_cl = state.clone();
                         let host_cl = cef_host.clone();
@@ -736,9 +767,12 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                                 host.close_tab(tab_id);
                                 ensure_active_tab_browser(&state_cl, &mut host, &vp_cl);
                             }
-                            if let Some(f) = ref_cl.borrow().as_ref() {
-                                f();
-                            }
+                            let ref_idle = ref_cl.clone();
+                            gtk::glib::idle_add_local_once(move || {
+                                if let Some(f) = ref_idle.borrow().as_ref() {
+                                    f();
+                                }
+                            });
                         });
                     }
                     overlay.add_overlay(&close_btn);
@@ -776,16 +810,6 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         });
                         overlay.add_overlay(&audio_btn);
                     }
-
-                    // Revela o botão de fechar somente no hover (sem bloquear cliques no ícone)
-                    let motion = gtk::EventControllerMotion::new();
-                    {
-                        let cb_enter = close_btn.clone();
-                        motion.connect_enter(move |_, _, _| cb_enter.set_visible(true));
-                        let cb_leave = close_btn.clone();
-                        motion.connect_leave(move |_| cb_leave.set_visible(false));
-                    }
-                    overlay.add_controller(motion);
 
                     tabs_box.append(&overlay);
                 }
@@ -859,7 +883,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             f();
                         }
                     });
-                    attach_context_menu(select_btn.upcast_ref(), tab_id);
+                    attach_tab_gestures(select_btn.upcast_ref(), tab_id);
 
                     row.append(&select_btn);
 
@@ -917,9 +941,12 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             host.close_tab(tab_id);
                             ensure_active_tab_browser(&state_cl, &mut host, &vp_cl);
                         }
-                        if let Some(f) = ref_cl.borrow().as_ref() {
-                            f();
-                        }
+                        let ref_idle = ref_cl.clone();
+                        gtk::glib::idle_add_local_once(move || {
+                            if let Some(f) = ref_idle.borrow().as_ref() {
+                                f();
+                            }
+                        });
                     });
 
                     row.append(&close_btn);
