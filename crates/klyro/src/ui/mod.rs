@@ -263,11 +263,11 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     url_box.set_hexpand(true);
     url_box.set_overflow(gtk::Overflow::Hidden);
 
-    let shield_btn = gtk::Button::with_label("🛡");
+    let shield_btn = gtk::Button::from_icon_name("security-high-symbolic");
     shield_btn.add_css_class("flat");
     shield_btn.add_css_class("klyro-shield-btn");
     shield_btn.add_css_class("active");
-    shield_btn.set_tooltip_text(Some("Adblock nativo — clique para pausar/retomar neste site"));
+    shield_btn.set_tooltip_text(Some("Segurança e proteções do site"));
 
     let url_entry = gtk::Entry::builder()
         .placeholder_text("Pesquisar no Bing ou digitar URL...")
@@ -518,13 +518,34 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                     "non-starred-symbolic"
                 });
 
-                let paused = extract_host(&tab.url)
-                    .map(|h| st.adblock.is_host_allowed(&h))
-                    .unwrap_or(false)
-                    || !st.adblock.is_enabled();
+                let is_blank = tab.url.is_empty() || tab.url == "about:blank";
+                let is_https = tab.url.starts_with("https://");
+                let host_opt = extract_host(&tab.url);
+                let host_allowed = host_opt
+                    .as_deref()
+                    .map(|h| st.adblock.is_host_allowed(h))
+                    .unwrap_or(false);
+                let paused = host_allowed || !st.adblock.is_enabled();
                 shield_btn.remove_css_class("active");
                 shield_btn.remove_css_class("paused");
-                shield_btn.add_css_class(if paused { "paused" } else { "active" });
+                shield_btn.remove_css_class("local");
+                if is_blank {
+                    shield_btn.set_icon_name("security-medium-symbolic");
+                    shield_btn.add_css_class("local");
+                    shield_btn.set_tooltip_text(Some("Nova aba — proteções e segurança"));
+                } else if paused {
+                    shield_btn.set_icon_name("security-low-symbolic");
+                    shield_btn.add_css_class("paused");
+                    shield_btn.set_tooltip_text(Some("Adblock pausado neste site — clique para detalhes"));
+                } else if !is_https {
+                    shield_btn.set_icon_name("security-medium-symbolic");
+                    shield_btn.add_css_class("paused");
+                    shield_btn.set_tooltip_text(Some("Conexão HTTP não segura — clique para detalhes"));
+                } else {
+                    shield_btn.set_icon_name("security-high-symbolic");
+                    shield_btn.add_css_class("active");
+                    shield_btn.set_tooltip_text(Some("HTTPS seguro + Adblock ativo — clique para detalhes"));
+                }
 
                 if host.status.cef_active {
                     if tab.url.is_empty() || tab.url == "about:blank" {
@@ -1285,19 +1306,203 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
     }
     {
         let state = state.clone();
+        let host = cef_host.clone();
+        let viewport = viewport.clone();
         let refresh = refresh_viewport_info.clone();
-        shield_btn.connect_clicked(move |_| {
+        shield_btn.connect_clicked(move |btn| {
+            host.borrow().release_focus_to_gtk(extract_xid(&viewport));
+
+            let (tab_id, url, blocked_count, global_enabled, host_allowed, shorts_enabled) = {
+                let st = state.borrow();
+                let Some(tab) = st.tabs.active_tab() else {
+                    return;
+                };
+                let h_allowed = extract_host(&tab.url)
+                    .map(|h| st.adblock.is_host_allowed(&h))
+                    .unwrap_or(false);
+                (
+                    tab.id,
+                    tab.url.clone(),
+                    tab.blocked_count,
+                    st.adblock.is_enabled(),
+                    h_allowed,
+                    st.config.block_youtube_shorts,
+                )
+            };
+
+            let host_name = extract_host(&url);
+            let is_blank = url.is_empty() || url == "about:blank";
+            let is_https = url.starts_with("https://");
+            let is_youtube = host_name
+                .as_deref()
+                .map(|h| h.ends_with("youtube.com") || h.ends_with("youtu.be"))
+                .unwrap_or(false);
+
+            let popover = gtk::Popover::builder()
+                .has_arrow(true)
+                .autohide(true)
+                .position(gtk::PositionType::Bottom)
+                .build();
+            popover.add_css_class("klyro-shield-popover");
+            popover.set_parent(btn);
+            let pop_cleanup = popover.clone();
+            popover.connect_closed(move |_| {
+                pop_cleanup.unparent();
+            });
+
+            let box_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            box_root.set_margin_top(12);
+            box_root.set_margin_bottom(12);
+            box_root.set_margin_start(14);
+            box_root.set_margin_end(14);
+            box_root.set_width_request(px(290, ui_scale));
+
+            // Cabeçalho de segurança da conexão
+            let conn_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let conn_icon_name = if is_blank {
+                "security-medium-symbolic"
+            } else if is_https {
+                "channel-secure-symbolic"
+            } else {
+                "channel-insecure-symbolic"
+            };
+            let conn_icon = gtk::Image::from_icon_name(conn_icon_name);
+            conn_icon.set_pixel_size(px(20, ui_scale));
+            conn_icon.add_css_class(if is_blank {
+                "dim-label"
+            } else if is_https {
+                "klyro-conn-secure"
+            } else {
+                "klyro-conn-insecure"
+            });
+            let conn_texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let conn_title = gtk::Label::new(Some(if is_blank {
+                "Página local (Nova aba)"
+            } else if is_https {
+                "Conexão segura (HTTPS)"
+            } else {
+                "Conexão não segura (HTTP)"
+            }));
+            conn_title.set_xalign(0.0);
+            conn_title.add_css_class("heading");
+            let conn_sub = gtk::Label::new(Some(
+                host_name.as_deref().unwrap_or("about:blank"),
+            ));
+            conn_sub.set_xalign(0.0);
+            conn_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            conn_sub.add_css_class("dim-label");
+            conn_texts.append(&conn_title);
+            conn_texts.append(&conn_sub);
+            conn_row.append(&conn_icon);
+            conn_row.append(&conn_texts);
+            box_root.append(&conn_row);
+
+            box_root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+            // Switch do Adblock para este site
+            let ad_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            let ad_texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            ad_texts.set_hexpand(true);
+            let ad_title = gtk::Label::new(Some("Proteção contra anúncios"));
+            ad_title.set_xalign(0.0);
+            let ad_sub_text = if !global_enabled {
+                "Desativado globalmente em Configurações".to_string()
+            } else if host_name.is_none() {
+                "Ativo globalmente (sem site carregado)".to_string()
+            } else if host_allowed {
+                "Pausado neste site".to_string()
+            } else {
+                format!("{blocked_count} bloqueado(s) nesta aba")
+            };
+            let ad_sub = gtk::Label::new(Some(&ad_sub_text));
+            ad_sub.set_xalign(0.0);
+            ad_sub.add_css_class("dim-label");
+            ad_texts.append(&ad_title);
+            ad_texts.append(&ad_sub);
+            let ad_switch = gtk::Switch::new();
+            ad_switch.set_valign(gtk::Align::Center);
+            ad_switch.set_active(global_enabled && !host_allowed);
+            ad_switch.set_sensitive(global_enabled && host_name.is_some());
+            ad_row.append(&ad_texts);
+            ad_row.append(&ad_switch);
+            box_root.append(&ad_row);
+
+            // Botão para recarregar após alterar a proteção do site
+            let reload_hint_btn = gtk::Button::with_label("Recarregar página");
+            reload_hint_btn.set_visible(!is_blank);
             {
-                let mut st = state.borrow_mut();
-                if let Some(url) = st.tabs.active_tab().map(|t| t.url.clone())
-                    && let Some(host) = extract_host(&url)
-                {
-                    st.adblock.toggle_host(&host);
-                    st.config.adblock_allowlist = st.adblock.allowlist_snapshot();
-                    st.persist_config();
-                }
+                let h_rel = host.clone();
+                let pop_rel = popover.clone();
+                reload_hint_btn.connect_clicked(move |_| {
+                    h_rel.borrow().reload(tab_id);
+                    pop_rel.popdown();
+                });
             }
-            refresh();
+
+            if let Some(h_name) = host_name.clone() {
+                let st_sw = state.clone();
+                let ref_sw = refresh.clone();
+                let ad_sub_c = ad_sub.clone();
+                let rel_btn_c = reload_hint_btn.clone();
+                ad_switch.connect_state_set(move |_, active| {
+                    let mut st = st_sw.borrow_mut();
+                    let currently_allowed = st.adblock.is_host_allowed(&h_name);
+                    let want_allowed = !active;
+                    if currently_allowed != want_allowed {
+                        st.adblock.toggle_host(&h_name);
+                        st.config.adblock_allowlist = st.adblock.allowlist_snapshot();
+                        st.persist_config();
+                    }
+                    drop(st);
+                    ad_sub_c.set_text(if active {
+                        "Ativo — recarregue para aplicar"
+                    } else {
+                        "Pausado neste site — recarregue"
+                    });
+                    rel_btn_c.add_css_class("suggested-action");
+                    ref_sw();
+                    gtk::glib::Propagation::Proceed
+                });
+            }
+
+            // Toggle rápido de YouTube Shorts quando estiver no YouTube
+            if is_youtube {
+                let sh_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                let sh_texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                sh_texts.set_hexpand(true);
+                let sh_title = gtk::Label::new(Some("Bloquear YouTube Shorts"));
+                sh_title.set_xalign(0.0);
+                let sh_sub = gtk::Label::new(Some("Efeito imediato nas abas abertas"));
+                sh_sub.set_xalign(0.0);
+                sh_sub.add_css_class("dim-label");
+                sh_texts.append(&sh_title);
+                sh_texts.append(&sh_sub);
+                let sh_switch = gtk::Switch::new();
+                sh_switch.set_valign(gtk::Align::Center);
+                sh_switch.set_active(shorts_enabled);
+                sh_row.append(&sh_texts);
+                sh_row.append(&sh_switch);
+                box_root.append(&sh_row);
+
+                let st_sh = state.clone();
+                let h_sh = host.clone();
+                sh_switch.connect_state_set(move |_, active| {
+                    {
+                        let mut st = st_sh.borrow_mut();
+                        st.config.block_youtube_shorts = active;
+                        st.persist_config();
+                    }
+                    h_sh.borrow().set_block_youtube_shorts(active);
+                    gtk::glib::Propagation::Proceed
+                });
+            }
+
+            if !is_blank {
+                box_root.append(&reload_hint_btn);
+            }
+
+            popover.set_child(Some(&box_root));
+            popover.popup();
         });
     }
     {
