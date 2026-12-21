@@ -136,7 +136,7 @@ fn tab_monogram(tab: &TabEntry) -> String {
         return "◈".to_string();
     }
     if tab.url.is_empty() || tab.url == "about:blank" {
-        return "+".to_string();
+        return "○".to_string();
     }
     let host = extract_host(&tab.url).unwrap_or_default();
     let cleaned = host.strip_prefix("www.").unwrap_or(&host);
@@ -157,6 +157,16 @@ fn build_tab_icon_widget(
     favicons: &Rc<RefCell<FaviconCache>>,
     pixel_size: i32,
 ) -> gtk::Widget {
+    if !tab.incognito && (tab.url.is_empty() || tab.url == "about:blank") {
+        let img = gtk::Image::from_icon_name("web-browser-symbolic");
+        img.set_pixel_size(pixel_size);
+        img.add_css_class("klyro-favicon");
+        img.add_css_class("dim-label");
+        if tab.hibernated {
+            img.add_css_class("hibernated");
+        }
+        return img.upcast();
+    }
     if !tab.incognito
         && let Some(tex) = favicons
             .borrow_mut()
