@@ -135,6 +135,16 @@ pub fn import_passwords_from_profile(
     profile_dir: &Path,
     primary_password: Option<&str>,
 ) -> Result<(usize, usize)> {
+    let decrypted = read_passwords_from_profile(profile_dir, primary_password)?;
+    vault.merge_batch(decrypted)
+}
+
+/// Lê e descriptografa senhas de um perfil local do Firefox via `libnss3` (em memória,
+/// usando cópia temporária `0700` para funcionar mesmo com o Firefox aberto).
+pub fn read_passwords_from_profile(
+    profile_dir: &Path,
+    primary_password: Option<&str>,
+) -> Result<Vec<(String, String, String)>> {
     let logins_src = profile_dir.join("logins.json");
     let key4_src = profile_dir.join("key4.db");
     if !logins_src.is_file() || !key4_src.is_file() {
@@ -153,7 +163,7 @@ pub fn import_passwords_from_profile(
         let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700));
     }
 
-    let result = (|| -> Result<(usize, usize)> {
+    let result = (|| -> Result<Vec<(String, String, String)>> {
         fs::copy(&key4_src, tmp_dir.join("key4.db"))?;
         for extra in ["cert9.db", "pkcs11.txt"] {
             let p = profile_dir.join(extra);
@@ -165,8 +175,7 @@ pub fn import_passwords_from_profile(
         let parsed: FirefoxLoginsFile =
             serde_json::from_str(&logins_raw).context("logins.json inválido")?;
 
-        let decrypted = decrypt_with_nss(&tmp_dir, &parsed.logins, primary_password)?;
-        vault.merge_batch(decrypted)
+        decrypt_with_nss(&tmp_dir, &parsed.logins, primary_password)
     })();
 
     let _ = fs::remove_dir_all(&tmp_dir);

@@ -6,7 +6,8 @@ use klyro_core::{
     bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync, bitwarden_unlock,
     bitwarden_unlock_with_password, discover_firefox_profiles, filter_query_for_url,
     generate_password, import_bitwarden_into_local_vault, import_bookmarks_from_profile,
-    import_history_from_profile, import_passwords_from_csv, import_passwords_from_profile,
+    import_entries_into_bitwarden, import_history_from_profile, import_passwords_from_csv,
+    import_passwords_from_profile, read_passwords_from_profile,
 };
 use std::rc::Rc;
 
@@ -56,9 +57,14 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
     let bw_sync_btn = gtk::Button::with_label("Sincronizar");
     let bw_mirror_btn = gtk::Button::with_label("Copiar p/ cofre local");
     bw_mirror_btn.set_tooltip_text(Some("Salva uma cópia criptografada offline no cofre KWallet"));
+    let bw_from_ff_btn = gtk::Button::with_label("Importar do Firefox");
+    bw_from_ff_btn.set_tooltip_text(Some(
+        "Lê logins.json + key4.db via libnss3 e envia direto para o Bitwarden (CSV temporário em RAM apagado na hora)",
+    ));
     bw_actions.append(&bw_unlock_btn);
     bw_actions.append(&bw_lock_btn);
     bw_actions.append(&bw_sync_btn);
+    bw_actions.append(&bw_from_ff_btn);
     bw_actions.append(&bw_mirror_btn);
     bw_box.append(&bw_actions);
 
@@ -132,6 +138,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         let bw_unlock_btn = bw_unlock_btn.clone();
         let bw_lock_btn = bw_lock_btn.clone();
         let bw_sync_btn = bw_sync_btn.clone();
+        let bw_from_ff_btn = bw_from_ff_btn.clone();
         let bw_mirror_btn = bw_mirror_btn.clone();
         Rc::new(move |query: &str| {
             while let Some(child) = bw_list.first_child() {
@@ -144,6 +151,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                     bw_unlock_btn.set_sensitive(false);
                     bw_lock_btn.set_sensitive(false);
                     bw_sync_btn.set_sensitive(false);
+                    bw_from_ff_btn.set_sensitive(false);
                     bw_mirror_btn.set_sensitive(false);
 
                     let row1 = adw::ActionRow::builder()
@@ -184,6 +192,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                     bw_unlock_btn.set_sensitive(false);
                     bw_lock_btn.set_sensitive(false);
                     bw_sync_btn.set_sensitive(false);
+                    bw_from_ff_btn.set_sensitive(false);
                     bw_mirror_btn.set_sensitive(false);
 
                     let cmd_hint = match backend {
@@ -208,6 +217,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                     bw_unlock_btn.set_sensitive(true);
                     bw_lock_btn.set_sensitive(false);
                     bw_sync_btn.set_sensitive(false);
+                    bw_from_ff_btn.set_sensitive(false);
                     bw_mirror_btn.set_sensitive(false);
                     bw_list.append(
                         &adw::ActionRow::builder()
@@ -224,6 +234,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                     bw_unlock_btn.set_sensitive(false);
                     bw_lock_btn.set_sensitive(true);
                     bw_sync_btn.set_sensitive(true);
+                    bw_from_ff_btn.set_sensitive(true);
                     bw_mirror_btn.set_sensitive(true);
 
                     let q_owned = query.to_string();
@@ -499,6 +510,56 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                     Ok(Err(err)) => {
                         st_c.set_text(&format!("Falha ao sincronizar: {err}"));
                         btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                }
+            });
+        });
+    }
+    {
+        let bw_from_ff_btn = bw_from_ff_btn.clone();
+        let status_c = bw_status_label.clone();
+        let rf = refresh_bitwarden.clone();
+        let bw_search = bw_search.clone();
+        bw_from_ff_btn.connect_clicked(move |btn| {
+            let profiles = discover_firefox_profiles();
+            let Some(profile) = profiles.into_iter().find(|p| p.has_logins) else {
+                status_c.set_text("Nenhum perfil do Firefox com logins.json + key4.db encontrado.");
+                return;
+            };
+            btn.set_sensitive(false);
+            status_c.set_text(&format!(
+                "Importando senhas do perfil {} direto para o Bitwarden...",
+                profile.name
+            ));
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = read_passwords_from_profile(&profile.path, None)
+                    .and_then(|entries| import_entries_into_bitwarden(&entries));
+                let _ = tx.send(res);
+            });
+            let btn_c = btn.clone();
+            let st_c = status_c.clone();
+            let rf_c = rf.clone();
+            let search_c = bw_search.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+                match rx.try_recv() {
+                    Ok(Ok(count)) => {
+                        btn_c.set_sensitive(true);
+                        st_c.set_text(&format!(
+                            "Concluído: {count} senhas enviadas do Firefox para o Bitwarden!"
+                        ));
+                        rf_c(&search_c.text());
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        btn_c.set_sensitive(true);
+                        st_c.set_text(&format!("Falha na importação: {err:#}"));
                         gtk::glib::ControlFlow::Break
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,

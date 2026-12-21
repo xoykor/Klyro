@@ -385,6 +385,65 @@ pub fn import_bitwarden_into_local_vault(vault: &mut PasswordVault) -> Result<(u
     Ok((added, skipped))
 }
 
+/// Importa credenciais lidas do Firefox direto para o Bitwarden oficial (`bw import firefoxcsv`)
+/// usando arquivo temporário em RAM (`$XDG_RUNTIME_DIR`, permissão `0600`) sobrescrito e apagado logo em seguida.
+pub fn import_entries_into_bitwarden(entries: &[(String, String, String)]) -> Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    if BitwardenBackend::detect() != BitwardenBackend::Bw {
+        bail!("Importação direta requer o CLI oficial `bw` instalado e desbloqueado.");
+    }
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp_csv = runtime_dir.join(format!("klyro_bw_import_{}.csv", std::process::id()));
+
+    // Serializa no formato oficial esperado por `bw import firefoxcsv`.
+    let mut csv_bytes = Vec::new();
+    {
+        let mut wtr = csv::Writer::from_writer(&mut csv_bytes);
+        wtr.write_record(["url", "username", "password", "httpRealm", "formActionOrigin", "guid", "timeCreated", "timeLastUsed", "timePasswordChanged"])?;
+        for (url, user, pass) in entries {
+            wtr.write_record([url.as_str(), user.as_str(), pass.as_str(), "", url.as_str(), "", "", "", ""])?;
+        }
+        wtr.flush()?;
+    }
+
+    // Cria com permissão 0600 apenas para o usuário atual.
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_csv)?;
+        f.write_all(&csv_bytes)?;
+        f.sync_all()?;
+    }
+
+    let import_res = bw_command()
+        .args(["import", "firefoxcsv"])
+        .arg(&tmp_csv)
+        .output()
+        .context("Falha ao executar bw import firefoxcsv");
+
+    // Sobrescreve com zeros e remove o arquivo temporário imediatamente.
+    let zero_len = csv_bytes.len();
+    let _ = std::fs::write(&tmp_csv, vec![0u8; zero_len]);
+    let _ = std::fs::remove_file(&tmp_csv);
+
+    let out = import_res?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let _ = bitwarden_sync();
+    Ok(entries.len())
+}
+
 /// Filtra entradas cujo nome ou URI combine com o host exato de `page_url` (proteção anti-phishing).
 pub fn filter_query_for_url(page_url: &str) -> String {
     extract_host(page_url)
