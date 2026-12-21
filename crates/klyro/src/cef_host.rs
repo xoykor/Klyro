@@ -206,6 +206,7 @@ mod backend {
         active_tab: Arc<Mutex<Option<TabId>>>,
         viewport: Arc<Mutex<ViewportRect>>,
         audible_sources: Arc<Mutex<std::collections::HashSet<String>>>,
+        force_dark_web: bool,
         download_dir: PathBuf,
     }
 
@@ -416,6 +417,7 @@ mod backend {
                 frame: Option<&mut Frame>,
                 _transition_type: TransitionType,
             ) {
+                let mut frame = frame;
                 if let Some(ref f) = frame
                     && f.is_main() != 0
                     && let Ok(mut set) = self.shared.audible_sources.lock()
@@ -427,7 +429,10 @@ mod backend {
                         is_audible: false,
                     });
                 }
-                inject_cosmetic_css(&self.shared.adblock, frame);
+                inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
+                if self.shared.force_dark_web {
+                    inject_qr_dark_fix(frame);
+                }
             }
 
             fn on_load_end(
@@ -438,9 +443,46 @@ mod backend {
             ) {
                 let mut frame = frame;
                 inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
+                if self.shared.force_dark_web {
+                    inject_qr_dark_fix(frame.as_deref_mut());
+                }
                 inject_audio_observer(frame);
             }
         }
+    }
+
+    /// Impede que o `WebContentsForceDark` inverta QR codes (WhatsApp Web, Pix, 2FA, Discord etc.)
+    /// e garante borda branca (*quiet zone*) para leitura imediata pela câmera do celular.
+    fn inject_qr_dark_fix(frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        let url = CefString::from(&frame.url()).to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        const QR_FIX_JS: &str = r#"(()=>{
+const id='klyro-qr-dark-fix';
+if(document.getElementById(id))return;
+const s=document.createElement('style');
+s.id=id;
+s.textContent=`
+[data-ref],[data-ref] canvas,[data-testid="qrcode"],[data-testid="qrcode"] canvas,
+canvas[aria-label*="QR" i],canvas[aria-label*="qr" i],
+img[alt*="QR" i],img[alt*="qr" i],
+canvas[aria-label*="Scan" i],canvas[aria-label*="Escane" i]{
+  color-scheme:only light!important;
+  forced-color-adjust:none!important;
+  background-color:#ffffff!important;
+}
+[data-ref]{
+  padding:14px!important;
+  border-radius:12px!important;
+}
+`;
+(document.head||document.documentElement).appendChild(s);
+})();"#;
+        let code = CefString::from(QR_FIX_JS);
+        let script_url = CefString::from("klyro://qr-dark-fix");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
     fn inject_audio_observer(frame: Option<&mut Frame>) {
@@ -638,6 +680,7 @@ setTimeout(check,500);
         pub host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         pub active_tab: Arc<Mutex<Option<TabId>>>,
         pub viewport: Arc<Mutex<ViewportRect>>,
+        pub force_dark_web: bool,
         pub download_dir: PathBuf,
         pub incognito_ctx: Option<RequestContext>,
     }
@@ -657,6 +700,7 @@ setTimeout(check,500);
                 host_windows: Arc::new(Mutex::new(HashMap::new())),
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
+                force_dark_web: config.force_dark_web,
                 download_dir: config.resolved_download_dir(),
                 incognito_ctx,
             };
@@ -727,6 +771,7 @@ setTimeout(check,500);
                 active_tab: Arc::clone(&self.active_tab),
                 viewport: Arc::clone(&self.viewport),
                 audible_sources: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                force_dark_web: self.force_dark_web,
                 download_dir: self.download_dir.clone(),
             };
 
