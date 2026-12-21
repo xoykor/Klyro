@@ -1,4 +1,4 @@
-use klyro_core::{AdblockEngine, KlyroConfig, KlyroPaths, TabId, build_cef_switches};
+use klyro_core::{AdblockEngine, KlyroConfig, KlyroPaths, TabId, ThemeMode, build_cef_switches};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -574,13 +574,29 @@ mod backend {
             };
             let incognito_ctx = request_context_create_context(Some(&incog_settings), None);
 
-            Self {
+            let state = Self {
                 browsers: Arc::new(Mutex::new(HashMap::new())),
                 host_windows: Arc::new(Mutex::new(HashMap::new())),
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
                 download_dir: config.resolved_download_dir(),
                 incognito_ctx,
+            };
+            state.apply_color_scheme(config.theme);
+            state
+        }
+
+        pub fn apply_color_scheme(&self, mode: ThemeMode) {
+            let variant = match mode {
+                ThemeMode::Dark => ColorVariant::DARK,
+                ThemeMode::Light => ColorVariant::LIGHT,
+                ThemeMode::System => ColorVariant::SYSTEM,
+            };
+            if let Some(ctx) = request_context_get_global_context() {
+                ctx.set_chrome_color_scheme(variant, 0);
+            }
+            if let Some(ctx) = &self.incognito_ctx {
+                ctx.set_chrome_color_scheme(variant, 0);
             }
         }
 
@@ -915,6 +931,12 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         self.real.sync_visibility(Some(tab_id));
         let _ = tab_id;
+    }
+
+    pub fn set_theme_mode(&self, mode: ThemeMode) {
+        #[cfg(feature = "cef-backend")]
+        self.real.apply_color_scheme(mode);
+        let _ = mode;
     }
 
     /// Libera o foco de teclado do Chromium filho e devolve o foco X11 para a janela GTK4 pai.

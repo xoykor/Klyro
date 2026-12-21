@@ -61,6 +61,8 @@ impl SearchEngine {
 #[serde(default)]
 pub struct KlyroConfig {
     pub theme: ThemeMode,
+    /// Força modo escuro seletivo do Chromium (`WebContentsForceDark`) em todos os sites.
+    pub force_dark_web: bool,
     pub search_engine: SearchEngine,
     pub home_url: String,
     pub restore_session: bool,
@@ -90,6 +92,7 @@ impl Default for KlyroConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            force_dark_web: true,
             search_engine: SearchEngine::Bing,
             home_url: "https://www.bing.com".to_string(),
             restore_session: true,

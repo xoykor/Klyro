@@ -48,6 +48,11 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         switches.push(("enable-quic".into(), None));
     }
 
+    if cfg.force_dark_web {
+        enabled_features.push("WebContentsForceDark");
+        switches.push(("force-dark-mode".into(), None));
+    }
+
     if cfg.low_ram_mode {
         // Limita cache em disco/memória descontrolado e reduz pressão de GC.
         switches.push(("disk-cache-size".into(), Some("268435456".into()))); // 256 MiB

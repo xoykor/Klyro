@@ -1113,7 +1113,15 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let vp = viewport.clone();
         settings_btn.connect_clicked(move |_| {
             host.borrow().release_focus_to_gtk(extract_xid(&vp));
-            dialogs::show_settings_dialog(&win, st.clone(), Rc::new(apply_theme));
+            let host_cb = host.clone();
+            dialogs::show_settings_dialog(
+                &win,
+                st.clone(),
+                Rc::new(move |mode| {
+                    apply_theme(mode);
+                    host_cb.borrow().set_theme_mode(mode);
+                }),
+            );
         });
     }
 

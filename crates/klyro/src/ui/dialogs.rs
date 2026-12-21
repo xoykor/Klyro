@@ -625,6 +625,14 @@ pub fn show_settings_dialog(
     });
     list.append(&theme_row);
 
+    // Modo escuro forçado em todos os sites (WebContentsForceDark)
+    let force_dark_row = adw::SwitchRow::builder()
+        .title("Forçar modo escuro em todos os sites")
+        .subtitle("Inversão seletiva do Chromium (preserva fotos e vídeos; reinicie ao alterar)")
+        .active(cfg.force_dark_web)
+        .build();
+    list.append(&force_dark_row);
+
     // Mecanismo de busca
     let search_row = adw::ComboRow::builder().title("Mecanismo de busca padrão").build();
     let engines = gtk::StringList::new(&["Bing", "Google", "DuckDuckGo", "Brave Search"]);
@@ -713,6 +721,14 @@ pub fn show_settings_dialog(
                 st.persist_config();
             }
             apply_theme(mode);
+        });
+    }
+    {
+        let state = state.clone();
+        force_dark_row.connect_active_notify(move |r| {
+            let mut st = state.borrow_mut();
+            st.config.force_dark_web = r.is_active();
+            st.persist_config();
         });
     }
     {
