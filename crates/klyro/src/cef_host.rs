@@ -205,6 +205,7 @@ mod backend {
         tx: Sender<BrowserEvent>,
         browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
         host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        pending_destroy_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         active_tab: Arc<Mutex<Option<TabId>>>,
         viewport: Arc<Mutex<ViewportRect>>,
         audible_sources: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -265,6 +266,17 @@ mod backend {
             fn on_before_close(&self, _browser: Option<&mut Browser>) {
                 if let Ok(mut map) = self.shared.browsers.lock() {
                     map.remove(&self.shared.tab_id);
+                }
+                // Destrói o container X11 de 24 bits SOMENTE após o Chromium encerrar a superfície EGL/GPU,
+                // evitando `eglSwapBuffers: Failed to retrieve the size of the parent window` e crash da GPU.
+                if let Some(host_win) = self
+                    .shared
+                    .pending_destroy_windows
+                    .lock()
+                    .ok()
+                    .and_then(|mut m| m.remove(&self.shared.tab_id))
+                {
+                    x11::destroy_window(get_xdisplay().cast(), host_win);
                 }
             }
 
@@ -452,9 +464,55 @@ mod backend {
                 if self.shared.force_dark_web {
                     inject_qr_dark_fix(frame.as_deref_mut());
                 }
+                inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
                 inject_audio_observer(frame);
             }
         }
+    }
+
+    /// Neutraliza anúncios inline do player do YouTube (ex.: `adPlacements` no JSON)
+    /// silenciando e pulando instantaneamente quando o Adblock está ativo para o YouTube.
+    fn inject_youtube_ad_skip(adblock: &AdblockEngine, frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        if !adblock.is_enabled() || frame.is_main() == 0 {
+            return;
+        }
+        let url = CefString::from(&frame.url()).to_string();
+        let Some(host) = klyro_core::extract_host(&url) else {
+            return;
+        };
+        if !(host.ends_with("youtube.com") || host.ends_with("youtu.be"))
+            || adblock.is_host_allowed(&host)
+        {
+            return;
+        }
+        const YT_SKIP_JS: &str = r#"(()=>{
+if(window.__klyroYtSkip)return;
+window.__klyroYtSkip=true;
+let mutedByKlyro=false;
+const tick=()=>{
+  const player=document.querySelector('#movie_player');
+  const adActive=player&&(player.classList.contains('ad-showing')||player.classList.contains('ad-interrupting'));
+  const v=player&&player.querySelector('video');
+  if(!adActive){
+    if(v&&mutedByKlyro){v.muted=false;mutedByKlyro=false;}
+    return;
+  }
+  if(v){
+    if(!v.muted){v.muted=true;mutedByKlyro=true;}
+    if(Number.isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.1){
+      v.currentTime=v.duration;
+    }
+  }
+  const skip=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
+  if(skip)skip.click();
+};
+new MutationObserver(tick).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
+setInterval(tick,400);
+})();"#;
+        let code = CefString::from(YT_SKIP_JS);
+        let script_url = CefString::from("klyro://yt-ad-skip");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
     /// Impede que o `WebContentsForceDark` inverta QR codes (WhatsApp Web, Pix, 2FA, Discord etc.)
@@ -966,6 +1024,7 @@ setTimeout(check,500);
     pub struct RealCefState {
         pub browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
         pub host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        pub pending_destroy_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         pub active_tab: Arc<Mutex<Option<TabId>>>,
         pub viewport: Arc<Mutex<ViewportRect>>,
         pub force_dark_web: bool,
@@ -986,6 +1045,7 @@ setTimeout(check,500);
             let state = Self {
                 browsers: Arc::new(Mutex::new(HashMap::new())),
                 host_windows: Arc::new(Mutex::new(HashMap::new())),
+                pending_destroy_windows: Arc::new(Mutex::new(HashMap::new())),
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
                 force_dark_web: config.force_dark_web,
@@ -1056,6 +1116,7 @@ setTimeout(check,500);
                 tx,
                 browsers: Arc::clone(&self.browsers),
                 host_windows: Arc::clone(&self.host_windows),
+                pending_destroy_windows: Arc::clone(&self.pending_destroy_windows),
                 active_tab: Arc::clone(&self.active_tab),
                 viewport: Arc::clone(&self.viewport),
                 audible_sources: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -1321,13 +1382,23 @@ impl CefHost {
         {
             use cef::{ImplBrowser, ImplBrowserHost};
             let removed = self.real.browsers.lock().ok().and_then(|mut m| m.remove(&tab_id));
+            if let Some(host_win) = self.real.host_windows.lock().ok().and_then(|mut m| m.remove(&tab_id)) {
+                let dpy = cef::get_xdisplay().cast();
+                // Esconde imediatamente, mas só destrói em `on_before_close` (evita crash do processo GPU).
+                crate::platform::x11::set_window_visible(dpy, host_win, false);
+                if removed.is_some() {
+                    if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
+                        pending.insert(tab_id, host_win);
+                    }
+                } else {
+                    crate::platform::x11::destroy_window(dpy, host_win);
+                }
+            }
             if let Some(browser) = removed
                 && let Some(host) = browser.host()
             {
+                host.was_hidden(1);
                 host.close_browser(1);
-            }
-            if let Some(host_win) = self.real.host_windows.lock().ok().and_then(|mut m| m.remove(&tab_id)) {
-                crate::platform::x11::destroy_window(cef::get_xdisplay().cast(), host_win);
             }
         }
         #[cfg(not(feature = "cef-backend"))]

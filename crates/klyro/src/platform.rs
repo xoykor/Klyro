@@ -196,7 +196,7 @@ pub mod x11 {
             } else {
                 XUnmapWindow(display, win as Window);
             }
-            XFlush(display);
+            XSync(display, 0);
         }
     }
 
