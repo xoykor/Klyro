@@ -24,10 +24,12 @@ pub struct TabEntry {
 
 impl TabEntry {
     pub fn display_title(&self) -> &str {
-        if !self.title.trim().is_empty() {
+        if !self.title.trim().is_empty() && self.title != "about:blank" {
             &self.title
-        } else if !self.url.is_empty() {
+        } else if !self.url.is_empty() && self.url != "about:blank" {
             &self.url
+        } else if self.incognito {
+            "Nova aba anônima"
         } else {
             "Nova aba"
         }

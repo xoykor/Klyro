@@ -46,6 +46,9 @@ fn tab_monogram(tab: &TabEntry) -> String {
     if tab.hibernated {
         return "☾".to_string();
     }
+    if tab.url.is_empty() || tab.url == "about:blank" {
+        return "+".to_string();
+    }
     let host = extract_host(&tab.url).unwrap_or_default();
     let cleaned = host.strip_prefix("www.").unwrap_or(&host);
     let source = if !cleaned.is_empty() {
@@ -389,7 +392,12 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                 window.set_title(Some(&format!("{} — Klyro", tab.display_title())));
                 if !url_entry.has_focus() {
                     suppress_ac.set(true);
-                    url_entry.set_text(&tab.url);
+                    let display_url = if tab.url == "about:blank" {
+                        ""
+                    } else {
+                        tab.url.as_str()
+                    };
+                    url_entry.set_text(display_url);
                     suppress_ac.set(false);
                 }
                 if tab.incognito {
@@ -1317,7 +1325,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                             tab.title = title.clone();
                             let url = tab.url.clone();
                             let incog = tab.incognito;
-                            if !incog {
+                            if !incog && !url.is_empty() && url != "about:blank" {
                                 let _ = st.storage.record_visit(&url, &title);
                             }
                             need_rebuild = true;
@@ -1328,7 +1336,7 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
                         if let Some(tab) = st.tabs.get_mut(tab_id) {
                             tab.url = url.clone();
                             let incog = tab.incognito;
-                            if !incog {
+                            if !incog && !url.is_empty() && url != "about:blank" {
                                 let _ = st.storage.record_visit(&url, "");
                             }
                             st.persist_session();

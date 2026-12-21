@@ -94,7 +94,7 @@ impl Default for KlyroConfig {
             theme: ThemeMode::Dark,
             force_dark_web: true,
             search_engine: SearchEngine::Bing,
-            home_url: "https://www.bing.com".to_string(),
+            home_url: "about:blank".to_string(),
             restore_session: true,
             sidebar_collapsed: false,
             sidebar_width: 248,
