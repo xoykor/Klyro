@@ -41,7 +41,7 @@ fi
 
 # Flags otimizadas para 31 GiB RAM + 24 threads (sem ThinLTO e com symbol_level=1).
 export CEF_USE_GN=1
-export GN_DEFINES="is_official_build=true use_sysroot=true symbol_level=1 is_cfi=false use_thin_lto=false proprietary_codecs=true ffmpeg_branding=Chrome"
+export GN_DEFINES="is_official_build=true use_sysroot=true symbol_level=1 is_cfi=false use_thin_lto=false chrome_pgo_phase=0 proprietary_codecs=true ffmpeg_branding=Chrome"
 export NINJA_STATUS="[%f/%t %p %e] "
 
 ARGS=(
