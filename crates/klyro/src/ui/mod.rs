@@ -1323,12 +1323,16 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         settings_btn.connect_clicked(move |_| {
             host.borrow().release_focus_to_gtk(extract_xid(&vp));
             let host_cb = host.clone();
+            let host_shorts = host.clone();
             dialogs::show_settings_dialog(
                 &win,
                 st.clone(),
                 Rc::new(move |mode| {
                     apply_theme(mode);
                     host_cb.borrow().set_theme_mode(mode);
+                }),
+                Rc::new(move |enabled| {
+                    host_shorts.borrow().set_block_youtube_shorts(enabled);
                 }),
             );
         });

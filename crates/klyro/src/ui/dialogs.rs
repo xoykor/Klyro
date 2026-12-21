@@ -1124,6 +1124,7 @@ pub fn show_settings_dialog(
     parent: &adw::ApplicationWindow,
     state: SharedState,
     apply_theme: Rc<dyn Fn(ThemeMode)>,
+    apply_block_shorts: Rc<dyn Fn(bool)>,
 ) {
     let win = make_dialog_window(parent, "Configurações — Klyro", 540, 520);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1189,6 +1190,14 @@ pub fn show_settings_dialog(
     update_lists_btn.set_sensitive(!super::adblock_updater::is_updating());
     adblock_row.add_suffix(&update_lists_btn);
     list.append(&adblock_row);
+
+    // Bloqueador de YouTube Shorts
+    let block_shorts_row = adw::SwitchRow::builder()
+        .title("Bloquear YouTube Shorts")
+        .subtitle("Esconde prateleiras, cards, aba do canal e menu Shorts (efeito imediato)")
+        .active(cfg.block_youtube_shorts)
+        .build();
+    list.append(&block_shorts_row);
 
     // Hibernação de abas
     let hib_row = adw::SwitchRow::builder()
@@ -1314,6 +1323,19 @@ pub fn show_settings_dialog(
             st.config.adblock_enabled = r.is_active();
             st.adblock.set_enabled(r.is_active());
             st.persist_config();
+        });
+    }
+    {
+        let state = state.clone();
+        let apply_shorts = apply_block_shorts.clone();
+        block_shorts_row.connect_active_notify(move |r| {
+            let active = r.is_active();
+            {
+                let mut st = state.borrow_mut();
+                st.config.block_youtube_shorts = active;
+                st.persist_config();
+            }
+            apply_shorts(active);
         });
     }
     {

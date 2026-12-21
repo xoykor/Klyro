@@ -57,7 +57,7 @@ mod backend {
     use cef::args::Args;
     use cef::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     wrap_app! {
@@ -210,6 +210,7 @@ mod backend {
         viewport: Arc<Mutex<ViewportRect>>,
         audible_sources: Arc<Mutex<std::collections::HashSet<String>>>,
         force_dark_web: bool,
+        block_youtube_shorts: Arc<AtomicBool>,
         download_dir: PathBuf,
     }
 
@@ -448,6 +449,9 @@ mod backend {
                     });
                 }
                 inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
+                if self.shared.block_youtube_shorts.load(Ordering::Relaxed) {
+                    inject_youtube_shorts_blocker(frame.as_deref_mut(), true);
+                }
                 if self.shared.force_dark_web {
                     inject_qr_dark_fix(frame);
                 }
@@ -464,10 +468,69 @@ mod backend {
                 if self.shared.force_dark_web {
                     inject_qr_dark_fix(frame.as_deref_mut());
                 }
+                inject_youtube_shorts_blocker(
+                    frame.as_deref_mut(),
+                    self.shared.block_youtube_shorts.load(Ordering::Relaxed),
+                );
                 inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
                 inject_audio_observer(frame);
             }
         }
+    }
+
+    /// Esconde (ou restaura, ao desligar o toggle) prateleiras, cards, aba do canal,
+    /// chips de busca e atalhos do YouTube Shorts via CSS puro (zero overhead em SPA).
+    pub(super) fn inject_youtube_shorts_blocker(frame: Option<&mut Frame>, enabled: bool) {
+        let Some(frame) = frame else { return };
+        if frame.is_main() == 0 {
+            return;
+        }
+        let url = CefString::from(&frame.url()).to_string();
+        let Some(host) = klyro_core::extract_host(&url) else {
+            return;
+        };
+        if !(host.ends_with("youtube.com") || host.ends_with("youtu.be")) {
+            return;
+        }
+        const YT_SHORTS_CSS: &str = r#"
+ytd-reel-shelf-renderer,
+ytd-rich-shelf-renderer[is-shorts],
+ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts]),
+ytd-rich-section-renderer:has(ytd-reel-shelf-renderer),
+grid-shelf-view-model:has(ytm-shorts-lockup-view-model),
+grid-shelf-view-model:has(ytm-shorts-lockup-view-model-v2),
+ytd-rich-item-renderer:has(a[href^="/shorts/"]),
+ytd-video-renderer:has(a[href^="/shorts/"]),
+ytd-grid-video-renderer:has(a[href^="/shorts/"]),
+ytd-compact-video-renderer:has(a[href^="/shorts/"]),
+yt-lockup-view-model:has(a[href^="/shorts/"]),
+ytd-reel-item-renderer,
+ytm-shorts-lockup-view-model,
+ytm-shorts-lockup-view-model-v2,
+ytm-reel-shelf-renderer,
+ytm-pivot-bar-item-renderer:has(.pivot-shorts),
+ytd-guide-entry-renderer:has(a[title="Shorts"]),
+ytd-guide-entry-renderer:has(a[href^="/shorts"]),
+ytd-mini-guide-entry-renderer[aria-label="Shorts"],
+ytd-mini-guide-entry-renderer:has(a[title="Shorts"]),
+ytd-mini-guide-entry-renderer:has(a[href^="/shorts"]),
+yt-tab-shape[tab-title="Shorts"],
+tp-yt-paper-tab:has(a[href$="/shorts"]),
+yt-chip-cloud-chip-renderer:has(yt-formatted-string[title="Shorts"]){
+  display:none!important;
+}
+"#;
+        let script = if enabled {
+            format!(
+                "(()=>{{const id='klyro-block-shorts';if(document.getElementById(id))return;const s=document.createElement('style');s.id=id;s.textContent=`{YT_SHORTS_CSS}`;(document.head||document.documentElement).appendChild(s);}})();"
+            )
+        } else {
+            "(()=>{const s=document.getElementById('klyro-block-shorts');if(s)s.remove();})();"
+                .to_string()
+        };
+        let code = CefString::from(script.as_str());
+        let script_url = CefString::from("klyro://yt-shorts-block");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
     /// Neutraliza anúncios inline do player do YouTube (ex.: `adPlacements` no JSON)
@@ -1028,6 +1091,7 @@ setTimeout(check,500);
         pub active_tab: Arc<Mutex<Option<TabId>>>,
         pub viewport: Arc<Mutex<ViewportRect>>,
         pub force_dark_web: bool,
+        pub block_youtube_shorts: Arc<AtomicBool>,
         pub download_dir: PathBuf,
         pub incognito_ctx: Option<RequestContext>,
     }
@@ -1049,11 +1113,23 @@ setTimeout(check,500);
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
                 force_dark_web: config.force_dark_web,
+                block_youtube_shorts: Arc::new(AtomicBool::new(config.block_youtube_shorts)),
                 download_dir: config.resolved_download_dir(),
                 incognito_ctx,
             };
             state.apply_color_scheme(config.theme);
             state
+        }
+
+        pub fn set_block_youtube_shorts(&self, enabled: bool) {
+            self.block_youtube_shorts.store(enabled, Ordering::Relaxed);
+            if let Ok(map) = self.browsers.lock() {
+                for browser in map.values() {
+                    if let Some(mut frame) = browser.main_frame() {
+                        inject_youtube_shorts_blocker(Some(&mut frame), enabled);
+                    }
+                }
+            }
         }
 
         pub fn apply_color_scheme(&self, mode: ThemeMode) {
@@ -1121,6 +1197,7 @@ setTimeout(check,500);
                 viewport: Arc::clone(&self.viewport),
                 audible_sources: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 force_dark_web: self.force_dark_web,
+                block_youtube_shorts: Arc::clone(&self.block_youtube_shorts),
                 download_dir: self.download_dir.clone(),
             };
 
@@ -1422,6 +1499,12 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         self.real.apply_color_scheme(mode);
         let _ = mode;
+    }
+
+    pub fn set_block_youtube_shorts(&self, enabled: bool) {
+        #[cfg(feature = "cef-backend")]
+        self.real.set_block_youtube_shorts(enabled);
+        let _ = enabled;
     }
 
     pub fn zoom_delta(&self, tab_id: TabId, delta: i32) -> Option<u32> {

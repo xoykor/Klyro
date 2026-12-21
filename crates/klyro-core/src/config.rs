@@ -73,6 +73,9 @@ pub struct KlyroConfig {
     pub adblock_enabled: bool,
     pub adblock_allowlist: BTreeSet<String>,
 
+    /// Esconde prateleiras, cards, abas e botões do YouTube Shorts (com efeito imediato).
+    pub block_youtube_shorts: bool,
+
     /// Hibernação automática de abas inativas (padrão: 10 minutos).
     pub hibernation_enabled: bool,
     pub hibernation_minutes: u64,
@@ -100,6 +103,7 @@ impl Default for KlyroConfig {
             sidebar_width: 248,
             adblock_enabled: true,
             adblock_allowlist: BTreeSet::new(),
+            block_youtube_shorts: true,
             hibernation_enabled: true,
             hibernation_minutes: 10,
             hardware_video_decode: true,
