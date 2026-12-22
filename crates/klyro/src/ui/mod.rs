@@ -1,4 +1,5 @@
 mod adblock_updater;
+mod apng_bg;
 mod context_menu;
 mod dialogs;
 mod favicons;
@@ -103,7 +104,13 @@ fn apply_css(ui_scale: f64) {
     }
 }
 
-fn apply_custom_theme_css(state: &SharedState) {
+fn apply_custom_theme_css(
+    state: &SharedState,
+    chrome_root: &gtk::Overlay,
+    bg_overlay: &gtk::Overlay,
+    anim_gen: &Rc<Cell<u64>>,
+    shutting_down: &Rc<Cell<bool>>,
+) {
     let (themes_dir, theme_id, accent_override) = {
         let st = state.borrow();
         (
@@ -115,7 +122,15 @@ fn apply_custom_theme_css(state: &SharedState) {
     let theme = theme_id
         .as_deref()
         .and_then(|id| klyro_core::load_theme_by_id(&themes_dir, id));
-    let css = klyro_core::generate_theme_css(theme.as_ref(), accent_override.as_deref());
+    let animated =
+        apng_bg::apply_animated_layers(bg_overlay, theme.as_ref(), anim_gen, shutting_down);
+    let mut css = klyro_core::generate_theme_css(theme.as_ref(), accent_override.as_deref());
+    if animated {
+        chrome_root.add_css_class("klyro-chrome-animated");
+        css.push_str("\n.klyro-chrome-root.klyro-chrome-animated { background-image: none; }\n");
+    } else {
+        chrome_root.remove_css_class("klyro-chrome-animated");
+    }
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
@@ -309,7 +324,6 @@ pub fn build_window(
     );
 
     let state: SharedState = Rc::new(RefCell::new(app_state));
-    apply_custom_theme_css(&state);
     let cef_host = {
         let st = state.borrow();
         Rc::new(RefCell::new(CefHost::new(
@@ -321,6 +335,7 @@ pub fn build_window(
 
     let tab_zooms: Rc<RefCell<HashMap<TabId, u32>>> = Rc::new(RefCell::new(HashMap::new()));
     let shutting_down = Rc::new(Cell::new(false));
+    let theme_anim_gen = Rc::new(Cell::new(0u64));
     let open_perm_origins: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
 
     let window = adw::ApplicationWindow::builder()
@@ -333,8 +348,18 @@ pub fn build_window(
     let download_ids: Rc<RefCell<HashMap<u32, (i64, String, bool)>>> =
         Rc::new(RefCell::new(HashMap::new()));
 
+    let root_overlay = gtk::Overlay::new();
+    root_overlay.add_css_class("klyro-chrome-root");
+    let bg_overlay = gtk::Overlay::new();
+    bg_overlay.set_can_target(false);
+    bg_overlay.set_hexpand(true);
+    bg_overlay.set_vexpand(true);
+    root_overlay.set_child(Some(&bg_overlay));
+
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    root.add_css_class("klyro-chrome-root");
+    root.set_hexpand(true);
+    root.set_vexpand(true);
+    apply_custom_theme_css(&state, &root_overlay, &bg_overlay, &theme_anim_gen, &shutting_down);
 
     // ==================== Barra de Título / Toolbar ====================
     let header = adw::HeaderBar::builder()
@@ -610,6 +635,10 @@ pub fn build_window(
         let nav_ref = navigate_active_ref.clone();
         let st_sub = state.clone();
         let st_theme = state.clone();
+        let ro_theme = root_overlay.clone();
+        let bgo_theme = bg_overlay.clone();
+        let gen_theme = theme_anim_gen.clone();
+        let shut_theme = shutting_down.clone();
         let fav_clear = favicons.clone();
         let rb_ref = rebuild_tabs_ref.clone();
         let sync_flag = syncing_internal_subtab.clone();
@@ -623,7 +652,7 @@ pub fn build_window(
                 host_shorts.borrow().set_block_youtube_shorts(enabled);
             }),
             Rc::new(move || {
-                apply_custom_theme_css(&st_theme);
+                apply_custom_theme_css(&st_theme, &ro_theme, &bgo_theme, &gen_theme, &shut_theme);
             }),
             Rc::new(move || {
                 fav_clear.borrow_mut().clear();
@@ -671,7 +700,9 @@ pub fn build_window(
     body.append(&content_stack);
     root.append(&load_progress);
     root.append(&body);
-    window.set_content(Some(&root));
+    root_overlay.add_overlay(&root);
+    root_overlay.set_measure_overlay(&root, true);
+    window.set_content(Some(&root_overlay));
 
     let apply_sidebar_mode: Rc<dyn Fn(bool)> = {
         let sidebar = sidebar.clone();

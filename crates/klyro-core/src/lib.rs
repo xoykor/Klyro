@@ -38,7 +38,7 @@ pub use storage::{
 };
 pub use tabs::{TabEntry, TabId, TabManager};
 pub use themes::{
-    KlyroTheme, ThemeSource, chrome_crx_download_url, delete_installed_theme,
+    KlyroTheme, ThemeBgLayer, ThemeSource, chrome_crx_download_url, delete_installed_theme,
     extract_zip_from_crx, generate_theme_css, install_theme_from_archive, list_installed_themes,
     load_theme_by_id, parse_chrome_id_or_url, parse_firefox_slug_or_url, parse_hex_color,
 };
