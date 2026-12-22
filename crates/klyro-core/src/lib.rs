@@ -12,14 +12,15 @@ pub mod config;
 pub mod firefox_import;
 pub mod storage;
 pub mod tabs;
+pub mod themes;
 pub mod url_bar;
 pub mod vault;
 
 pub use adblock_engine::{AdblockEngine, DEFAULT_FILTER_LISTS};
 pub use bitwarden::{
     BitwardenBackend, BitwardenEntry, BitwardenSecret, BitwardenStatus, bitwarden_get_password,
-    bitwarden_get_secret, bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync,
-    bitwarden_unlock, bitwarden_unlock_with_password, filter_query_for_url,
+    bitwarden_get_secret, bitwarden_list, bitwarden_list_for_url, bitwarden_lock, bitwarden_status,
+    bitwarden_sync, bitwarden_unlock, bitwarden_unlock_with_password, filter_query_for_url,
     import_bitwarden_into_local_vault, import_entries_into_bitwarden,
 };
 pub use cef_flags::build_cef_switches;
@@ -36,5 +37,10 @@ pub use storage::{
     Storage, UrlSuggestion,
 };
 pub use tabs::{TabEntry, TabId, TabManager};
+pub use themes::{
+    KlyroTheme, ThemeSource, chrome_crx_download_url, delete_installed_theme,
+    extract_zip_from_crx, generate_theme_css, install_theme_from_archive, list_installed_themes,
+    load_theme_by_id, parse_chrome_id_or_url, parse_firefox_slug_or_url, parse_hex_color,
+};
 pub use url_bar::{extract_host, extract_origin, resolve_input};
 pub use vault::{PasswordEntry, PasswordVault, generate_password};

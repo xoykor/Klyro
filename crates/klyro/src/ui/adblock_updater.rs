@@ -18,27 +18,42 @@ pub fn is_updating() -> bool {
     updating_flag().load(Ordering::Relaxed)
 }
 
+type UpdateDoneCb = Box<dyn FnOnce(Result<(usize, u64), String>)>;
+
+struct FlagGuard(Arc<AtomicBool>);
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Baixa e atualiza listas públicas (EasyList, EasyPrivacy, uBlock Origin, Peter Lowe)
 /// em thread separada e recarrega o `AdblockEngine` na thread principal GTK4 (pois `adblock::Engine` é `!Send`).
 pub fn spawn_update(
     lists_dir: PathBuf,
     adblock: AdblockEngine,
     force: bool,
-    on_done: Option<Box<dyn FnOnce(Result<(usize, u64), String>)>>,
+    on_done: Option<UpdateDoneCb>,
 ) {
     if !force && !AdblockEngine::needs_list_update(&lists_dir, 72) {
+        if let Some(cb) = on_done {
+            cb(Ok((0, adblock.rule_count())));
+        }
         return;
     }
     let flag = updating_flag();
     if flag.swap(true, Ordering::SeqCst) {
+        if let Some(cb) = on_done {
+            cb(Err("Já existe uma atualização em andamento.".into()));
+        }
         return;
     }
 
     let (tx, rx) = mpsc::channel();
     let dir_bg = lists_dir.clone();
     std::thread::spawn(move || {
+        let _guard = FlagGuard(flag);
         let result = download_all_lists(&dir_bg);
-        flag.store(false, Ordering::SeqCst);
         let _ = tx.send(result);
     });
 
@@ -60,7 +75,12 @@ pub fn spawn_update(
             gtk::glib::ControlFlow::Break
         }
         Err(mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            if let Some(cb) = on_done.take() {
+                cb(Err("A atualização foi interrompida.".into()));
+            }
+            gtk::glib::ControlFlow::Break
+        }
     });
 }
 
@@ -81,22 +101,32 @@ fn download_all_lists(lists_dir: &PathBuf) -> Result<usize, String> {
         let tmp = lists_dir.join(format!("{filename}.tmp"));
         match agent.get(*url).call() {
             Ok(resp) => {
-                let mut body = String::new();
-                // Limite de 25 MB por lista para evitar uso excessivo de memória.
-                let mut reader = resp.into_body().into_reader().take(25 * 1024 * 1024);
-                match reader.read_to_string(&mut body) {
-                    Ok(_) if body.len() > 256 => {
-                        if let Err(e) =
-                            fs::write(&tmp, &body).and_then(|_| fs::rename(&tmp, &target))
-                        {
-                            let _ = fs::remove_file(&tmp);
-                            last_err = Some(format!("{filename}: {e}"));
-                        } else {
-                            downloaded += 1;
-                            tracing::info!(
-                                "Adblock: lista {filename} atualizada ({} KB)",
-                                body.len() / 1024
-                            );
+                const MAX_LIST_BYTES: usize = 25 * 1024 * 1024;
+                let mut raw = Vec::new();
+                let mut reader = resp.into_body().into_reader().take(MAX_LIST_BYTES as u64 + 1);
+                match reader.read_to_end(&mut raw) {
+                    Ok(_) if raw.len() > MAX_LIST_BYTES => {
+                        last_err = Some(format!("{filename}: arquivo excede 25 MB"));
+                    }
+                    Ok(_) if raw.len() > 256 => {
+                        match String::from_utf8(raw) {
+                            Ok(body) => {
+                                if let Err(e) =
+                                    fs::write(&tmp, &body).and_then(|_| fs::rename(&tmp, &target))
+                                {
+                                    let _ = fs::remove_file(&tmp);
+                                    last_err = Some(format!("{filename}: {e}"));
+                                } else {
+                                    downloaded += 1;
+                                    tracing::info!(
+                                        "Adblock: lista {filename} atualizada ({} KB)",
+                                        body.len() / 1024
+                                    );
+                                }
+                            }
+                            Err(_) => {
+                                last_err = Some(format!("{filename}: codificação UTF-8 inválida"));
+                            }
                         }
                     }
                     Ok(_) => {

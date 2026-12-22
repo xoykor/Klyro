@@ -158,6 +158,10 @@ fn main() {
 
     let _exit = app.run_with_args::<&str>(&[]);
 
+    // Libera explicitamente referências a janelas/CefHost/RequestContext antes de cef::shutdown().
+    handle_slot.borrow_mut().take();
+    drop(app);
+
     #[cfg(feature = "cef-backend")]
     {
         drop(_cef_runtime);

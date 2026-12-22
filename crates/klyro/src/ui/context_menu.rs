@@ -16,13 +16,20 @@ pub fn show_tab_context_menu(
     rebuild_tabs: Rc<dyn Fn()>,
     focus_url_bar: Rc<dyn Fn(bool)>,
 ) {
-    let (pinned, muted, hibernated, url, title, is_bookmarked, dup_count, can_reopen) = {
+    let (pinned, incognito, muted, hibernated, url, title, is_bookmarked, dup_count, can_reopen, has_below) = {
         let st = state.borrow();
         let Some(tab) = st.tabs.get(tab_id) else {
             return;
         };
+        let has_below = st
+            .tabs
+            .tabs()
+            .iter()
+            .position(|t| t.id == tab_id)
+            .is_some_and(|p| p + 1 < st.tabs.tabs().len());
         (
             tab.pinned,
+            tab.incognito,
             tab.muted,
             tab.hibernated,
             tab.url.clone(),
@@ -30,6 +37,7 @@ pub fn show_tab_context_menu(
             st.storage.is_bookmarked(&tab.url),
             st.tabs.count_duplicate_tabs(),
             st.tabs.can_reopen_closed(),
+            has_below,
         )
     };
 
@@ -46,9 +54,11 @@ pub fn show_tab_context_menu(
     popover.add_css_class("klyro-ctx-menu");
     popover.set_parent(anchor);
 
-    let pop_cleanup = popover.clone();
+    let pop_weak = popover.downgrade();
     popover.connect_closed(move |_| {
-        pop_cleanup.unparent();
+        if let Some(p) = pop_weak.upgrade() {
+            p.unparent();
+        }
     });
 
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -75,9 +85,11 @@ pub fn show_tab_context_menu(
         lbl.set_xalign(0.0);
         btn.set_child(Some(&lbl));
         btn.set_sensitive(enabled);
-        let pop = popover.clone();
+        let pop = popover.downgrade();
         btn.connect_clicked(move |_| {
-            pop.popdown();
+            if let Some(p) = pop.upgrade() {
+                p.popdown();
+            }
             on_click();
         });
         m.append(&btn);
@@ -105,7 +117,7 @@ pub fn show_tab_context_menu(
                 };
                 let xid = extract_xid(&vp);
                 let mut h = host.borrow_mut();
-                if !home.is_empty() && home != "about:blank" {
+                if !crate::ui::is_blank_or_internal(&home) {
                     h.ensure_browser(id, &home, false, xid);
                 }
                 h.set_active_tab(id);
@@ -200,7 +212,10 @@ pub fn show_tab_context_menu(
         let st = state.clone();
         let host = cef_host.clone();
         let rb = rebuild_tabs.clone();
-        let can_unload = !hibernated && state.borrow().tabs.active_id() != Some(tab_id);
+        let can_unload = !hibernated
+            && !incognito
+            && !pinned
+            && state.borrow().tabs.active_id() != Some(tab_id);
         add_item(
             &menu,
             "Descarregar aba (liberar RAM)",
@@ -240,6 +255,7 @@ pub fn show_tab_context_menu(
                     } else {
                         h.ensure_browser(id, &u, incog, xid);
                         h.set_active_tab(id);
+                        h.focus_browser(id);
                     }
                 }
                 rb();
@@ -263,7 +279,7 @@ pub fn show_tab_context_menu(
         add_item(
             &menu,
             label,
-            !u.is_empty(),
+            !crate::ui::is_blank_or_internal(&u),
             false,
             Box::new(move || {
                 let s = st.borrow();
@@ -416,7 +432,7 @@ pub fn show_tab_context_menu(
         add_item(
             &menu,
             "Fechar abas abaixo",
-            true,
+            has_below,
             false,
             Box::new(move || {
                 let ids = {
@@ -455,8 +471,14 @@ pub fn show_tab_context_menu(
                 if let Some((id, u, incog)) = reopened {
                     let xid = extract_xid(&vp);
                     let mut h = host.borrow_mut();
-                    h.ensure_browser(id, &u, incog, xid);
-                    h.set_active_tab(id);
+                    if crate::ui::is_blank_or_internal(&u) {
+                        h.set_active_tab(id);
+                        h.release_focus_to_gtk(xid);
+                    } else {
+                        h.ensure_browser(id, &u, incog, xid);
+                        h.set_active_tab(id);
+                        h.focus_browser(id);
+                    }
                 }
                 rb();
             }),

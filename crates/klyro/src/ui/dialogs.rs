@@ -2,25 +2,37 @@ use crate::platform::copy_secret_with_auto_clear;
 use crate::ui::state::SharedState;
 use adw::prelude::*;
 use klyro_core::{
-    BitwardenBackend, BitwardenStatus, HistoryClearRange, SearchEngine, ThemeMode,
-    bitwarden_get_password, bitwarden_list, bitwarden_lock, bitwarden_status, bitwarden_sync,
-    bitwarden_unlock, bitwarden_unlock_with_password, discover_firefox_profiles,
-    filter_query_for_url, generate_password, import_bitwarden_into_local_vault,
+    BitwardenBackend, BitwardenStatus, HistoryClearRange, KlyroTheme, SearchEngine, ThemeMode,
+    bitwarden_get_password, bitwarden_list, bitwarden_list_for_url, bitwarden_lock,
+    bitwarden_status, bitwarden_sync, bitwarden_unlock, bitwarden_unlock_with_password,
+    delete_installed_theme, discover_firefox_profiles, filter_query_for_url, generate_password,
     import_bookmarks_from_profile, import_entries_into_bitwarden, import_history_from_profile,
-    import_passwords_from_csv, import_passwords_from_profile_isolated,
-    read_passwords_from_profile_isolated,
+    import_passwords_from_csv, import_passwords_from_profile_isolated, list_installed_themes,
+    parse_hex_color, read_passwords_from_profile_isolated,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 
+fn fmt_pt_num(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out.chars().rev().collect()
+}
+
 fn make_dialog_window(parent: &adw::ApplicationWindow, title: &str, width: i32, height: i32) -> adw::Window {
-    let win = adw::Window::builder()
+    adw::Window::builder()
         .transient_for(parent)
         .modal(true)
         .title(title)
         .default_width(width)
         .default_height(height)
-        .build();
-    win
+        .build()
 }
 
 /// Gerenciador de senhas integrado ao Bitwarden (`rbw`/`bw`) + cofre local KWallet.
@@ -74,11 +86,11 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         .placeholder_text("Buscar no Bitwarden por site ou usuário...")
         .hexpand(true)
         .build();
-    let active_site_filter = state
+    let (active_page_url, active_site_filter) = state
         .borrow()
         .tabs
         .active_tab()
-        .map(|t| filter_query_for_url(&t.url))
+        .map(|t| (t.url.clone(), filter_query_for_url(&t.url)))
         .unwrap_or_default();
     let bw_site_btn = gtk::Button::with_label("Site atual");
     bw_site_btn.set_sensitive(!active_site_filter.is_empty());
@@ -133,6 +145,8 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
 
     let clear_secs_global = state.borrow().config.clipboard_clear_seconds;
 
+    let bw_gen = Rc::new(Cell::new(0u64));
+    let bw_site_mode = Rc::new(Cell::new(false));
     let refresh_bitwarden: Rc<dyn Fn(&str)> = {
         let bw_list = bw_list.clone();
         let bw_status_label = bw_status_label.clone();
@@ -141,205 +155,234 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         let bw_sync_btn = bw_sync_btn.clone();
         let bw_from_ff_btn = bw_from_ff_btn.clone();
         let bw_mirror_btn = bw_mirror_btn.clone();
+        let bw_gen = bw_gen.clone();
+        let bw_site_mode = bw_site_mode.clone();
+        let active_url = active_page_url.clone();
         Rc::new(move |query: &str| {
-            while let Some(child) = bw_list.first_child() {
-                bw_list.remove(&child);
-            }
-            let st = bitwarden_status();
-            match st {
-                BitwardenStatus::NotInstalled => {
-                    bw_status_label.set_text("Cliente Bitwarden (`rbw`) ainda não está instalado neste PC.");
-                    bw_unlock_btn.set_sensitive(false);
-                    bw_lock_btn.set_sensitive(false);
-                    bw_sync_btn.set_sensitive(false);
-                    bw_from_ff_btn.set_sensitive(false);
-                    bw_mirror_btn.set_sensitive(false);
+            let my_gen = bw_gen.get().wrapping_add(1);
+            bw_gen.set(my_gen);
+            let q_owned = query.to_string();
+            let site_mode = bw_site_mode.get();
+            let url_owned = active_url.clone();
 
-                    let row1 = adw::ActionRow::builder()
-                        .title("1. Instalar o cliente Rust `rbw`")
-                        .subtitle("sudo pacman -S rbw")
-                        .build();
-                    let cp1 = gtk::Button::from_icon_name("edit-copy-symbolic");
-                    cp1.add_css_class("flat");
-                    cp1.set_tooltip_text(Some("Copiar comando"));
-                    cp1.connect_clicked(|b| b.clipboard().set_text("sudo pacman -S rbw"));
-                    row1.add_suffix(&cp1);
-
-                    let row2 = adw::ActionRow::builder()
-                        .title("2. Conectar na sua conta Bitwarden grátis")
-                        .subtitle("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login")
-                        .build();
-                    let cp2 = gtk::Button::from_icon_name("edit-copy-symbolic");
-                    cp2.add_css_class("flat");
-                    cp2.set_tooltip_text(Some("Copiar comando"));
-                    cp2.connect_clicked(|b| {
-                        b.clipboard().set_text("rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login");
-                    });
-                    row2.add_suffix(&cp2);
-
-                    let row3 = adw::ActionRow::builder()
-                        .title("3. Reabrir este cofre")
-                        .subtitle("As mesmas senhas do celular, Firefox e PC aparecerão aqui automaticamente.")
-                        .build();
-                    bw_list.append(&row1);
-                    bw_list.append(&row2);
-                    bw_list.append(&row3);
-                }
-                BitwardenStatus::NotConfigured { backend, detail } => {
-                    bw_status_label.set_text(&format!(
-                        "{} detectado, mas ainda não conectado à sua conta. ({detail})",
-                        backend.label()
-                    ));
-                    bw_unlock_btn.set_sensitive(false);
-                    bw_lock_btn.set_sensitive(false);
-                    bw_sync_btn.set_sensitive(false);
-                    bw_from_ff_btn.set_sensitive(false);
-                    bw_mirror_btn.set_sensitive(false);
-
-                    let cmd_hint = match backend {
-                        BitwardenBackend::Bw => "bw login",
-                        _ => "rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login",
-                    };
-                    let row = adw::ActionRow::builder()
-                        .title("Conectar conta Bitwarden no terminal (uma única vez)")
-                        .subtitle(cmd_hint)
-                        .build();
-                    let cp = gtk::Button::from_icon_name("edit-copy-symbolic");
-                    cp.add_css_class("flat");
-                    cp.connect_clicked(move |b| b.clipboard().set_text(cmd_hint));
-                    row.add_suffix(&cp);
-                    bw_list.append(&row);
-                }
-                BitwardenStatus::Locked { backend } => {
-                    bw_status_label.set_text(&format!(
-                        "Bitwarden ({}) está bloqueado — clique em Desbloquear para acessar suas senhas.",
-                        backend.label()
-                    ));
-                    bw_unlock_btn.set_sensitive(true);
-                    bw_lock_btn.set_sensitive(false);
-                    bw_sync_btn.set_sensitive(false);
-                    bw_from_ff_btn.set_sensitive(false);
-                    bw_mirror_btn.set_sensitive(false);
-                    bw_list.append(
-                        &adw::ActionRow::builder()
-                            .title("Cofre bloqueado")
-                            .subtitle("A janela nativa de senha (pinentry) será aberta ao desbloquear.")
-                            .build(),
-                    );
-                }
-                BitwardenStatus::Unlocked { backend } => {
-                    bw_status_label.set_text(&format!(
-                        "Conectado via {} — carregando senhas...",
-                        backend.label()
-                    ));
-                    bw_unlock_btn.set_sensitive(false);
-                    bw_lock_btn.set_sensitive(true);
-                    bw_sync_btn.set_sensitive(true);
-                    bw_from_ff_btn.set_sensitive(true);
-                    bw_mirror_btn.set_sensitive(true);
-
-                    let q_owned = query.to_string();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(bitwarden_list(&q_owned));
-                    });
-
-                    let list_c = bw_list.clone();
-                    let status_c = bw_status_label.clone();
-                    gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-                        match rx.try_recv() {
-                            Ok(Ok(entries)) => {
-                                while let Some(child) = list_c.first_child() {
-                                    list_c.remove(&child);
-                                }
-                                status_c.set_text(&format!(
-                                    "Bitwarden ({}) desbloqueado — {} itens encontrados",
-                                    backend.label(),
-                                    entries.len()
-                                ));
-                                if entries.is_empty() {
-                                    list_c.append(
-                                        &adw::ActionRow::builder()
-                                            .title("Nenhum item encontrado")
-                                            .subtitle("Tente outro filtro ou clique em Sincronizar.")
-                                            .build(),
-                                    );
-                                    return gtk::glib::ControlFlow::Break;
-                                }
-                                for entry in entries.into_iter().take(200) {
-                                    let subtitle = if entry.folder.is_empty() {
-                                        entry.username.clone()
-                                    } else {
-                                        format!("{} • {}", entry.username, entry.folder)
-                                    };
-                                    let row = adw::ActionRow::builder()
-                                        .title(&entry.name)
-                                        .subtitle(&subtitle)
-                                        .build();
-
-                                    let copy_user = gtk::Button::from_icon_name("avatar-default-symbolic");
-                                    copy_user.add_css_class("flat");
-                                    copy_user.set_tooltip_text(Some("Copiar usuário"));
-                                    let u = entry.username.clone();
-                                    copy_user.connect_clicked(move |btn| btn.clipboard().set_text(&u));
-
-                                    let copy_pw = gtk::Button::from_icon_name("dialog-password-symbolic");
-                                    copy_pw.add_css_class("flat");
-                                    copy_pw.set_tooltip_text(Some("Copiar senha do Bitwarden (limpeza automática)"));
-                                    let id = entry.id.clone();
-                                    let status_pw = status_c.clone();
-                                    copy_pw.connect_clicked(move |btn| {
-                                        let (ptx, prx) = std::sync::mpsc::channel();
-                                        let id_bg = id.clone();
-                                        std::thread::spawn(move || {
-                                            let _ = ptx.send(bitwarden_get_password(&id_bg));
-                                        });
-                                        let btn_cb = btn.clone();
-                                        let st_cb = status_pw.clone();
-                                        gtk::glib::timeout_add_local(
-                                            std::time::Duration::from_millis(60),
-                                            move || match prx.try_recv() {
-                                                Ok(Ok(pw)) => {
-                                                    copy_secret_with_auto_clear(
-                                                        &btn_cb,
-                                                        &pw,
-                                                        clear_secs_global,
-                                                    );
-                                                    st_cb.set_text(&format!(
-                                                        "Senha copiada (será limpa em {clear_secs_global}s)."
-                                                    ));
-                                                    gtk::glib::ControlFlow::Break
-                                                }
-                                                Ok(Err(err)) => {
-                                                    st_cb.set_text(&format!("Erro ao ler senha: {err}"));
-                                                    gtk::glib::ControlFlow::Break
-                                                }
-                                                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                                    gtk::glib::ControlFlow::Continue
-                                                }
-                                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                                    gtk::glib::ControlFlow::Break
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    row.add_suffix(&copy_user);
-                                    row.add_suffix(&copy_pw);
-                                    list_c.append(&row);
-                                }
-                                gtk::glib::ControlFlow::Break
-                            }
-                            Ok(Err(err)) => {
-                                status_c.set_text(&format!("Erro ao listar Bitwarden: {err}"));
-                                gtk::glib::ControlFlow::Break
-                            }
-                            Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let st = bitwarden_status();
+                let list_res = match &st {
+                    BitwardenStatus::Unlocked { .. } => {
+                        if site_mode && !url_owned.is_empty() {
+                            Some(bitwarden_list_for_url(&url_owned))
+                        } else {
+                            Some(bitwarden_list(&q_owned))
                         }
-                    });
+                    }
+                    _ => None,
+                };
+                let _ = tx.send((st, list_res));
+            });
+
+            let bw_gen_c = bw_gen.clone();
+            let bw_list = bw_list.clone();
+            let status_c = bw_status_label.clone();
+            let bw_unlock_btn = bw_unlock_btn.clone();
+            let bw_lock_btn = bw_lock_btn.clone();
+            let bw_sync_btn = bw_sync_btn.clone();
+            let bw_from_ff_btn = bw_from_ff_btn.clone();
+            let bw_mirror_btn = bw_mirror_btn.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
+                if bw_gen_c.get() != my_gen {
+                    return gtk::glib::ControlFlow::Break;
                 }
-            }
+                match rx.try_recv() {
+                    Ok((st, list_res)) => {
+                        while let Some(child) = bw_list.first_child() {
+                            bw_list.remove(&child);
+                        }
+                        match st {
+                            BitwardenStatus::NotInstalled => {
+                                status_c.set_text("Cliente Bitwarden (`rbw`) ainda não está instalado neste PC.");
+                                bw_unlock_btn.set_sensitive(false);
+                                bw_lock_btn.set_sensitive(false);
+                                bw_sync_btn.set_sensitive(false);
+                                bw_from_ff_btn.set_sensitive(false);
+                                bw_mirror_btn.set_sensitive(false);
+
+                                let row1 = adw::ActionRow::builder()
+                                    .title("1. Instalar o cliente Rust `rbw`")
+                                    .subtitle("sudo pacman -S rbw")
+                                    .use_markup(false)
+                                    .build();
+                                let cp1 = gtk::Button::from_icon_name("edit-copy-symbolic");
+                                cp1.add_css_class("flat");
+                                cp1.set_tooltip_text(Some("Copiar comando"));
+                                cp1.connect_clicked(|b| b.clipboard().set_text("sudo pacman -S rbw"));
+                                row1.add_suffix(&cp1);
+
+                                let cmd2 = "rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login";
+                                let row2 = adw::ActionRow::builder()
+                                    .title("2. Conectar na sua conta Bitwarden grátis")
+                                    .subtitle(cmd2)
+                                    .use_markup(false)
+                                    .build();
+                                let cp2 = gtk::Button::from_icon_name("edit-copy-symbolic");
+                                cp2.add_css_class("flat");
+                                cp2.set_tooltip_text(Some("Copiar comando"));
+                                cp2.connect_clicked(move |b| b.clipboard().set_text(cmd2));
+                                row2.add_suffix(&cp2);
+
+                                let row3 = adw::ActionRow::builder()
+                                    .title("3. Reabrir este cofre")
+                                    .subtitle("As mesmas senhas do celular, Firefox e PC aparecerão aqui automaticamente.")
+                                    .use_markup(false)
+                                    .build();
+                                bw_list.append(&row1);
+                                bw_list.append(&row2);
+                                bw_list.append(&row3);
+                            }
+                            BitwardenStatus::NotConfigured { backend, detail } => {
+                                status_c.set_text(&format!(
+                                    "{} detectado, mas ainda não conectado à sua conta. ({detail})",
+                                    backend.label()
+                                ));
+                                bw_unlock_btn.set_sensitive(false);
+                                bw_lock_btn.set_sensitive(false);
+                                bw_sync_btn.set_sensitive(false);
+                                bw_from_ff_btn.set_sensitive(false);
+                                bw_mirror_btn.set_sensitive(false);
+
+                                let cmd_hint = match backend {
+                                    BitwardenBackend::Bw => "bw login",
+                                    _ => "rbw config set email SEU_EMAIL && rbw config set pinentry pinentry-qt && rbw login",
+                                };
+                                let row = adw::ActionRow::builder()
+                                    .title("Conectar conta Bitwarden no terminal (uma única vez)")
+                                    .subtitle(cmd_hint)
+                                    .use_markup(false)
+                                    .build();
+                                let cp = gtk::Button::from_icon_name("edit-copy-symbolic");
+                                cp.add_css_class("flat");
+                                cp.connect_clicked(move |b| b.clipboard().set_text(cmd_hint));
+                                row.add_suffix(&cp);
+                                bw_list.append(&row);
+                            }
+                            BitwardenStatus::Locked { backend } => {
+                                status_c.set_text(&format!(
+                                    "Bitwarden ({}) está bloqueado — clique em Desbloquear para acessar suas senhas.",
+                                    backend.label()
+                                ));
+                                bw_unlock_btn.set_sensitive(true);
+                                bw_lock_btn.set_sensitive(false);
+                                bw_sync_btn.set_sensitive(false);
+                                bw_from_ff_btn.set_sensitive(false);
+                                bw_mirror_btn.set_sensitive(false);
+                                bw_list.append(
+                                    &adw::ActionRow::builder()
+                                        .title("Cofre bloqueado")
+                                        .subtitle("A janela nativa de senha (pinentry) será aberta ao desbloquear.")
+                                        .use_markup(false)
+                                        .build(),
+                                );
+                            }
+                            BitwardenStatus::Unlocked { backend } => {
+                                bw_unlock_btn.set_sensitive(false);
+                                bw_lock_btn.set_sensitive(true);
+                                bw_sync_btn.set_sensitive(true);
+                                bw_from_ff_btn.set_sensitive(true);
+                                bw_mirror_btn.set_sensitive(true);
+                                match list_res {
+                                    Some(Ok(entries)) => {
+                                        status_c.set_text(&format!(
+                                            "Bitwarden ({}) desbloqueado — {} itens encontrados",
+                                            backend.label(),
+                                            entries.len()
+                                        ));
+                                        if entries.is_empty() {
+                                            bw_list.append(
+                                                &adw::ActionRow::builder()
+                                                    .title("Nenhum item encontrado")
+                                                    .subtitle("Tente outro filtro ou clique em Sincronizar.")
+                                                    .use_markup(false)
+                                                    .build(),
+                                            );
+                                        } else {
+                                            for entry in entries.into_iter().take(200) {
+                                                let subtitle = if entry.folder.is_empty() {
+                                                    entry.username.clone()
+                                                } else {
+                                                    format!("{} • {}", entry.username, entry.folder)
+                                                };
+                                                let row = adw::ActionRow::builder()
+                                                    .title(&entry.name)
+                                                    .subtitle(&subtitle)
+                                                    .use_markup(false)
+                                                    .build();
+
+                                                let copy_user = gtk::Button::from_icon_name("avatar-default-symbolic");
+                                                copy_user.add_css_class("flat");
+                                                copy_user.set_tooltip_text(Some("Copiar usuário"));
+                                                let u = entry.username.clone();
+                                                copy_user.connect_clicked(move |btn| btn.clipboard().set_text(&u));
+
+                                                let copy_pw = gtk::Button::from_icon_name("dialog-password-symbolic");
+                                                copy_pw.add_css_class("flat");
+                                                copy_pw.set_tooltip_text(Some("Copiar senha do Bitwarden (limpeza automática)"));
+                                                let id = entry.id.clone();
+                                                let status_pw = status_c.clone();
+                                                copy_pw.connect_clicked(move |btn| {
+                                                    let (ptx, prx) = std::sync::mpsc::channel();
+                                                    let id_bg = id.clone();
+                                                    std::thread::spawn(move || {
+                                                        let _ = ptx.send(bitwarden_get_password(&id_bg));
+                                                    });
+                                                    let btn_cb = btn.clone();
+                                                    let st_cb = status_pw.clone();
+                                                    gtk::glib::timeout_add_local(
+                                                        std::time::Duration::from_millis(60),
+                                                        move || match prx.try_recv() {
+                                                            Ok(Ok(pw)) => {
+                                                                copy_secret_with_auto_clear(
+                                                                    &btn_cb,
+                                                                    &pw,
+                                                                    clear_secs_global,
+                                                                );
+                                                                st_cb.set_text(&format!(
+                                                                    "Senha copiada (será limpa em {clear_secs_global}s)."
+                                                                ));
+                                                                gtk::glib::ControlFlow::Break
+                                                            }
+                                                            Ok(Err(err)) => {
+                                                                st_cb.set_text(&format!("Erro ao ler senha: {err}"));
+                                                                gtk::glib::ControlFlow::Break
+                                                            }
+                                                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                                                gtk::glib::ControlFlow::Continue
+                                                            }
+                                                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                                                gtk::glib::ControlFlow::Break
+                                                            }
+                                                        },
+                                                    );
+                                                });
+
+                                                row.add_suffix(&copy_user);
+                                                row.add_suffix(&copy_pw);
+                                                bw_list.append(&row);
+                                            }
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        status_c.set_text(&format!("Erro ao listar Bitwarden: {err}"));
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
+                }
+            });
         })
     };
 
@@ -347,13 +390,22 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
 
     {
         let rf = refresh_bitwarden.clone();
-        bw_search.connect_search_changed(move |e| rf(&e.text()));
+        let sm = bw_site_mode.clone();
+        bw_search.connect_search_changed(move |e| {
+            sm.set(false);
+            rf(&e.text());
+        });
     }
     {
         let bw_search = bw_search.clone();
         let site = active_site_filter.clone();
+        let sm = bw_site_mode.clone();
+        let rf = refresh_bitwarden.clone();
         bw_site_btn.connect_clicked(move |_| {
+            sm.set(true);
             bw_search.set_text(&site);
+            sm.set(true);
+            rf(&site);
         });
     }
     {
@@ -575,17 +627,65 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
     {
         let state_m = state.clone();
         let status_c = bw_status_label.clone();
-        bw_mirror_btn.connect_clicked(move |_| {
-            let mut st = state_m.borrow_mut();
-            match st.ensure_vault() {
-                Ok(vault) => match import_bitwarden_into_local_vault(vault) {
-                    Ok((added, skipped)) => status_c.set_text(&format!(
-                        "Backup offline concluído: {added} credenciais copiadas ({skipped} ignoradas)."
-                    )),
-                    Err(err) => status_c.set_text(&format!("Erro ao copiar para cofre local: {err}")),
-                },
-                Err(err) => status_c.set_text(&format!("KWallet indisponível: {err}")),
-            }
+        bw_mirror_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            status_c.set_text("Copiando entradas do Bitwarden para o cofre local...");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = (|| -> anyhow::Result<Vec<(String, String, String)>> {
+                    let entries = bitwarden_list("")?;
+                    let mut batch = Vec::new();
+                    for e in entries {
+                        if let Ok(sec) = klyro_core::bitwarden_get_secret(&e.id)
+                            && !sec.password.is_empty()
+                        {
+                            let origin = sec
+                                .uris
+                                .iter()
+                                .find_map(|u| klyro_core::extract_origin(u))
+                                .or_else(|| {
+                                    klyro_core::extract_origin(&format!("https://{}", sec.name.trim()))
+                                });
+                            if let Some(o) = origin {
+                                batch.push((o, sec.username, sec.password));
+                            }
+                        }
+                    }
+                    Ok(batch)
+                })();
+                let _ = tx.send(res);
+            });
+            let st_m = state_m.clone();
+            let status_cb = status_c.clone();
+            let btn_cb = btn.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                match rx.try_recv() {
+                    Ok(Ok(batch)) => {
+                        btn_cb.set_sensitive(true);
+                        let mut st = st_m.borrow_mut();
+                        match st.ensure_vault() {
+                            Ok(vault) => match vault.merge_batch(batch) {
+                                Ok((added, skipped)) => status_cb.set_text(&format!(
+                                    "Backup offline concluído: {added} credenciais copiadas ({skipped} ignoradas)."
+                                )),
+                                Err(err) => status_cb.set_text(&format!("Erro ao salvar no cofre local: {err}")),
+                            },
+                            Err(err) => status_cb.set_text(&format!("KWallet indisponível: {err}")),
+                        }
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        btn_cb.set_sensitive(true);
+                        status_cb.set_text(&format!("Erro ao ler Bitwarden: {err}"));
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        btn_cb.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                }
+            });
         });
     }
 
@@ -593,6 +693,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         let state = state.clone();
         let list_box = list_box.clone();
         let status_banner = status_banner.clone();
+        let search_ref = search_entry.clone();
         Rc::new(move |query: &str| {
             while let Some(child) = list_box.first_child() {
                 list_box.remove(&child);
@@ -616,6 +717,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                         let empty = adw::ActionRow::builder()
                             .title("Nenhuma senha encontrada")
                             .subtitle("Adicione uma nova ou importe direto do Firefox.")
+                            .use_markup(false)
                             .build();
                         list_box.append(&empty);
                         return;
@@ -624,6 +726,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                         let row = adw::ActionRow::builder()
                             .title(&entry.origin)
                             .subtitle(&entry.username)
+                            .use_markup(false)
                             .build();
 
                         let copy_user_btn = gtk::Button::from_icon_name("avatar-default-symbolic");
@@ -649,11 +752,31 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                         let state_del = state.clone();
                         let row_del = row.clone();
                         let list_del = list_box.clone();
+                        let banner_del = status_banner.clone();
+                        let _sr = search_ref.clone();
                         del_btn.connect_clicked(move |_| {
-                            if let Ok(v) = state_del.borrow_mut().ensure_vault() {
-                                let _ = v.remove_by_id(&id);
-                            }
+                            let new_total = match state_del.borrow_mut().ensure_vault() {
+                                Ok(v) => {
+                                    let _ = v.remove_by_id(&id);
+                                    Some(v.entries().len())
+                                }
+                                Err(_) => None,
+                            };
                             list_del.remove(&row_del);
+                            if let Some(t) = new_total {
+                                banner_del.set_text(&format!(
+                                    "Protegido por XChaCha20-Poly1305 + KWallet ({t} credenciais)"
+                                ));
+                                if t == 0 {
+                                    list_del.append(
+                                        &adw::ActionRow::builder()
+                                            .title("Nenhuma senha encontrada")
+                                            .subtitle("Adicione uma nova ou importe direto do Firefox.")
+                                            .use_markup(false)
+                                            .build(),
+                                    );
+                                }
+                            }
                         });
 
                         row.add_suffix(&copy_user_btn);
@@ -715,6 +838,12 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                 pw_clone.set_text(&generate_password(20));
             });
 
+            let err_lbl = gtk::Label::builder()
+                .xalign(0.0)
+                .wrap(true)
+                .visible(false)
+                .css_classes(["error"])
+                .build();
             let save_btn = gtk::Button::with_label("Salvar no cofre");
             save_btn.add_css_class("suggested-action");
 
@@ -724,6 +853,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
             form.append(&user_entry);
             form.append(&gtk::Label::builder().label("Senha").xalign(0.0).build());
             form.append(&pw_row);
+            form.append(&err_lbl);
             form.append(&save_btn);
             vbox.append(&form);
             add_win.set_content(Some(&vbox));
@@ -732,18 +862,30 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
             let populate_save = populate.clone();
             let search_save = search_entry.clone();
             let add_win_close = add_win.clone();
+            let err_c = err_lbl.clone();
             save_btn.connect_clicked(move |_| {
                 let origin = origin_entry.text().to_string();
                 let user = user_entry.text().to_string();
                 let pass = pw_entry.text().to_string();
                 if origin.trim().is_empty() || pass.is_empty() {
+                    err_c.set_text("Preencha o site e a senha.");
+                    err_c.set_visible(true);
                     return;
                 }
-                if let Ok(v) = state_save.borrow_mut().ensure_vault() {
-                    let _ = v.upsert(&origin, &user, &pass, "");
+                let res = state_save
+                    .borrow_mut()
+                    .ensure_vault()
+                    .and_then(|v| v.upsert(&origin, &user, &pass, "").map_err(|e| format!("{e:#}")));
+                match res {
+                    Ok(_) => {
+                        populate_save(&search_save.text());
+                        add_win_close.close();
+                    }
+                    Err(e) => {
+                        err_c.set_text(&format!("Falha ao salvar no cofre: {e}"));
+                        err_c.set_visible(true);
+                    }
                 }
-                populate_save(&search_save.text());
-                add_win_close.close();
             });
             add_win.present();
         });
@@ -923,6 +1065,7 @@ pub struct SettingsTabView {
     pub root: gtk::Widget,
     pub stack: adw::ViewStack,
     pub refresh_all: Rc<dyn Fn()>,
+    pub refresh_downloads: Rc<dyn Fn()>,
 }
 
 /// Constrói o conteúdo da sub-aba **Favoritos** (reutilizável na aba interna e em diálogos).
@@ -1092,6 +1235,7 @@ pub fn build_history_content(
     state: SharedState,
     open_url: Rc<dyn Fn(String)>,
     on_open_done: Option<Rc<dyn Fn()>>,
+    on_cache_cleared: Option<Rc<dyn Fn()>>,
 ) -> (gtk::Widget, Rc<dyn Fn()>) {
     let hist_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     hist_box.set_margin_top(12);
@@ -1228,6 +1372,7 @@ pub fn build_history_content(
         let state = state.clone();
         let dd = range_dropdown.clone();
         let fb = feedback_lbl.clone();
+        let on_cc = on_cache_cleared.clone();
         clear_cache_btn.connect_clicked(move |btn| {
             let range = selected_range(&dd);
             let cache_dir = state.borrow().paths.cache_dir.clone();
@@ -1242,10 +1387,14 @@ pub fn build_history_content(
 
             let btn_c = btn.clone();
             let fb_c = fb.clone();
+            let on_cc_c = on_cc.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
                 match rx.try_recv() {
                     Ok((removed, freed)) => {
                         btn_c.set_sensitive(true);
+                        if let Some(cb) = on_cc_c.as_ref() {
+                            cb();
+                        }
                         fb_c.set_text(&format!(
                             "Cache limpo ({}): {removed} arquivo(s), {} liberado(s). Cookies e logins foram mantidos.",
                             range.label(),
@@ -1345,31 +1494,36 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
     (dl_box.upcast(), fill)
 }
 
-/// Constrói o conteúdo da sub-aba **Configurações** (reutilizável na aba interna).
+/// Constrói o conteúdo da sub-aba **Configurações** organizada em seções,
+/// incluindo suporte a temas da loja do Firefox (`.xpi`) e da Chrome Web Store (`.crx`).
 pub fn build_settings_content(
     state: SharedState,
     apply_theme: Rc<dyn Fn(ThemeMode)>,
     apply_block_shorts: Rc<dyn Fn(bool)>,
+    refresh_visual_theme: Rc<dyn Fn()>,
 ) -> gtk::Widget {
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    page.set_margin_top(14);
-    page.set_margin_bottom(24);
-    page.set_margin_start(14);
-    page.set_margin_end(14);
-
-    let list = gtk::ListBox::new();
-    list.add_css_class("boxed-list");
-    list.set_selection_mode(gtk::SelectionMode::None);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    page.add_css_class("klyro-settings-page");
+    page.set_margin_top(16);
+    page.set_margin_bottom(28);
+    page.set_margin_start(16);
+    page.set_margin_end(16);
 
     let cfg = state.borrow().config.clone();
     let rules = state.borrow().adblock.rule_count();
+    let themes_dir = state.borrow().paths.themes_dir.clone();
 
-    // Tema
-    let theme_row = adw::ComboRow::builder().title("Tema da interface").build();
+    // ==================== 1. Aparência & Temas (Firefox / Chrome) ====================
+    let appearance_group = adw::PreferencesGroup::builder()
+        .title("Aparência e temas")
+        .description("Use temas integrados ou importe direto da loja do Firefox (.xpi) e da Chrome Web Store (.crx)")
+        .build();
+
+    let theme_row = adw::ComboRow::builder().title("Modo base da interface").build();
     let themes = gtk::StringList::new(&["Escuro", "Claro", "Seguir sistema"]);
     theme_row.set_model(Some(&themes));
     theme_row.set_selected(match cfg.theme {
@@ -1377,17 +1531,155 @@ pub fn build_settings_content(
         ThemeMode::Light => 1,
         ThemeMode::System => 2,
     });
-    list.append(&theme_row);
+    appearance_group.add(&theme_row);
 
-    // Modo escuro forçado em todos os sites (WebContentsForceDark)
+    // Preset / tema instalado
+    let theme_ids: std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let preset_row = adw::ComboRow::builder()
+        .title("Tema ativo")
+        .subtitle("Aplica na hora, sem reiniciar")
+        .build();
+    let remove_theme_btn = gtk::Button::from_icon_name("user-trash-symbolic");
+    remove_theme_btn.set_valign(gtk::Align::Center);
+    remove_theme_btn.add_css_class("flat");
+    remove_theme_btn.set_tooltip_text(Some("Remover tema instalado"));
+    preset_row.add_suffix(&remove_theme_btn);
+
+    let suppressing_preset = Rc::new(Cell::new(false));
+    let rebuild_theme_model: Rc<dyn Fn(Option<&str>)> = {
+        let preset_row = preset_row.clone();
+        let theme_ids = theme_ids.clone();
+        let themes_dir = themes_dir.clone();
+        let remove_btn = remove_theme_btn.clone();
+        let sup = suppressing_preset.clone();
+        Rc::new(move |selected_id: Option<&str>| {
+            sup.set(true);
+            let mut labels: Vec<String> = vec!["Padrão do sistema Klyro".to_string()];
+            let mut ids: Vec<Option<String>> = vec![None];
+            for t in KlyroTheme::builtins() {
+                labels.push(format!("{} (Integrado)", t.name));
+                ids.push(Some(t.id));
+            }
+            for t in list_installed_themes(&themes_dir) {
+                labels.push(format!("{} ({})", t.name, t.source.label()));
+                ids.push(Some(t.id));
+            }
+            let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let model = gtk::StringList::new(&str_refs);
+            preset_row.set_model(Some(&model));
+            let sel_idx = ids
+                .iter()
+                .position(|id| id.as_deref() == selected_id)
+                .unwrap_or(0);
+            preset_row.set_selected(sel_idx as u32);
+            let is_installed = selected_id.is_some_and(|id| {
+                !KlyroTheme::builtins().iter().any(|b| b.id == id)
+            });
+            remove_btn.set_sensitive(is_installed);
+            *theme_ids.borrow_mut() = ids;
+            sup.set(false);
+        })
+    };
+    rebuild_theme_model(cfg.theme_id.as_deref());
+    appearance_group.add(&preset_row);
+
+    // Cor de destaque opcional
+    let accent_presets: &[(&str, Option<&str>)] = &[
+        ("Padrão do tema", None),
+        ("Esmeralda", Some("#34d399")),
+        ("Azul", Some("#60a5fa")),
+        ("Violeta", Some("#a78bfa")),
+        ("Rosa", Some("#f472b6")),
+        ("Âmbar", Some("#fbbf24")),
+        ("Vermelho", Some("#f87171")),
+    ];
+    let accent_labels: Vec<&str> = accent_presets.iter().map(|(l, _)| *l).collect();
+    let accent_row = adw::ComboRow::builder()
+        .title("Cor de destaque")
+        .build();
+    accent_row.set_model(Some(&gtk::StringList::new(&accent_labels)));
+    let cur_accent_idx = cfg
+        .accent_color
+        .as_deref()
+        .and_then(|c| parse_hex_color(c))
+        .and_then(|hex| accent_presets.iter().position(|(_, v)| *v == Some(hex.as_str())))
+        .unwrap_or(0);
+    accent_row.set_selected(cur_accent_idx as u32);
+    appearance_group.add(&accent_row);
+
+    // Instalar tema da loja do Firefox ou Chrome
+    let store_row = adw::ActionRow::builder()
+        .title("Instalar da loja do Firefox ou Chrome")
+        .subtitle("Cole a URL do tema (addons.mozilla.org ou chromewebstore.google.com)")
+        .use_markup(false)
+        .build();
+    let store_entry = gtk::Entry::builder()
+        .placeholder_text("https://addons.mozilla.org/... ou chromewebstore...")
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    let store_install_btn = gtk::Button::with_label("Instalar");
+    store_install_btn.add_css_class("suggested-action");
+    store_install_btn.set_valign(gtk::Align::Center);
+    let store_file_btn = gtk::Button::with_label(".xpi/.crx");
+    store_file_btn.set_valign(gtk::Align::Center);
+    store_file_btn.set_tooltip_text(Some("Importar arquivo de tema .xpi, .crx ou .zip"));
+    let store_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    store_box.set_margin_top(6);
+    store_box.set_margin_bottom(6);
+    store_box.set_margin_start(12);
+    store_box.set_margin_end(12);
+    store_box.append(&store_entry);
+    store_box.append(&store_install_btn);
+    store_box.append(&store_file_btn);
+    appearance_group.add(&store_row);
+    appearance_group.add(&store_box);
+
+    // Buscar direto na loja do Firefox (AMO API v5)
+    let ff_search_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    ff_search_box.set_margin_top(4);
+    ff_search_box.set_margin_bottom(4);
+    ff_search_box.set_margin_start(12);
+    ff_search_box.set_margin_end(12);
+    let ff_search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Buscar temas na loja do Firefox (ex.: dark, nord, catppuccin)...")
+        .hexpand(true)
+        .build();
+    let ff_search_btn = gtk::Button::with_label("Buscar");
+    ff_search_box.append(&ff_search_entry);
+    ff_search_box.append(&ff_search_btn);
+    appearance_group.add(&ff_search_box);
+
+    let theme_feedback = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .margin_start(12)
+        .margin_end(12)
+        .css_classes(["dim-label"])
+        .build();
+    appearance_group.add(&theme_feedback);
+
+    let ff_results_list = gtk::ListBox::new();
+    ff_results_list.add_css_class("boxed-list");
+    ff_results_list.set_selection_mode(gtk::SelectionMode::None);
+    ff_results_list.set_visible(false);
+    appearance_group.add(&ff_results_list);
+
     let force_dark_row = adw::SwitchRow::builder()
         .title("Forçar modo escuro em todos os sites")
         .subtitle("Inversão seletiva do Chromium (preserva fotos e vídeos; reinicie ao alterar)")
         .active(cfg.force_dark_web)
         .build();
-    list.append(&force_dark_row);
+    appearance_group.add(&force_dark_row);
 
-    // Mecanismo de busca
+    page.append(&appearance_group);
+
+    // ==================== 2. Navegação & Busca ====================
+    let nav_group = adw::PreferencesGroup::builder()
+        .title("Navegação e busca")
+        .build();
     let search_row = adw::ComboRow::builder().title("Mecanismo de busca padrão").build();
     let engines = gtk::StringList::new(&["Bing", "Google", "DuckDuckGo", "Brave Search"]);
     search_row.set_model(Some(&engines));
@@ -1397,12 +1689,20 @@ pub fn build_settings_content(
         SearchEngine::DuckDuckGo => 2,
         SearchEngine::Brave => 3,
     });
-    list.append(&search_row);
+    nav_group.add(&search_row);
+    page.append(&nav_group);
 
-    // Adblock nativo
+    // ==================== 3. Privacidade & Adblock ====================
+    let priv_group = adw::PreferencesGroup::builder()
+        .title("Privacidade e bloqueio")
+        .build();
     let adblock_row = adw::SwitchRow::builder()
         .title("Adblock nativo (adblock-rust + CSS cosmético)")
-        .subtitle(&format!("{rules} regras ativas (EasyList, EasyPrivacy, uBlock, Peter Lowe)"))
+        .subtitle(format!(
+            "{} regras ativas (EasyList, EasyPrivacy, uBlock, Peter Lowe)",
+            fmt_pt_num(rules)
+        ))
+        .use_markup(false)
         .active(cfg.adblock_enabled)
         .build();
     let update_lists_btn = gtk::Button::with_label(if super::adblock_updater::is_updating() {
@@ -1413,62 +1713,99 @@ pub fn build_settings_content(
     update_lists_btn.set_valign(gtk::Align::Center);
     update_lists_btn.set_sensitive(!super::adblock_updater::is_updating());
     adblock_row.add_suffix(&update_lists_btn);
-    list.append(&adblock_row);
+    priv_group.add(&adblock_row);
 
-    // Bloqueador de YouTube Shorts
     let block_shorts_row = adw::SwitchRow::builder()
         .title("Bloquear YouTube Shorts")
         .subtitle("Esconde prateleiras, cards, aba do canal e menu Shorts (efeito imediato)")
         .active(cfg.block_youtube_shorts)
         .build();
-    list.append(&block_shorts_row);
+    priv_group.add(&block_shorts_row);
+    page.append(&priv_group);
 
-    // Hibernação de abas
+    // ==================== 4. Desempenho & Sessão ====================
+    let perf_group = adw::PreferencesGroup::builder()
+        .title("Desempenho e sessão")
+        .build();
     let hib_row = adw::SwitchRow::builder()
         .title("Hibernar abas inativas automaticamente")
         .subtitle("Nunca hiberna aba ativa, fixada, anônima ou com áudio")
         .active(cfg.hibernation_enabled)
         .build();
-    list.append(&hib_row);
+    perf_group.add(&hib_row);
 
     let hib_min_row = adw::SpinRow::with_range(1.0, 120.0, 1.0);
     hib_min_row.set_title("Tempo para hibernar (minutos)");
     hib_min_row.set_value(cfg.hibernation_minutes as f64);
-    list.append(&hib_min_row);
+    perf_group.add(&hib_min_row);
 
-    // Sessão
     let restore_row = adw::SwitchRow::builder()
         .title("Restaurar abas ao reabrir")
         .active(cfg.restore_session)
         .build();
-    list.append(&restore_row);
+    perf_group.add(&restore_row);
 
-    // Hardware & performance
     let vaapi_row = adw::SwitchRow::builder()
         .title("Decode de vídeo por hardware (VA-API)")
-        .subtitle("Recomendado para AMD RX 6700 XT e economia no power saver")
+        .subtitle("Recomendado para GPUs AMD/Intel e economia no modo power saver")
         .active(cfg.hardware_video_decode)
         .build();
-    list.append(&vaapi_row);
+    perf_group.add(&vaapi_row);
 
     let quic_row = adw::SwitchRow::builder()
         .title("HTTP/3 (QUIC)")
         .active(cfg.enable_quic)
         .build();
-    list.append(&quic_row);
+    perf_group.add(&quic_row);
 
     let low_ram_row = adw::SwitchRow::builder()
         .title("Modo RAM reduzida")
         .subtitle("Limita caches e processos renderer em segundo plano")
         .active(cfg.low_ram_mode)
         .build();
-    list.append(&low_ram_row);
+    perf_group.add(&low_ram_row);
+    page.append(&perf_group);
 
-    page.append(&list);
     scroll.set_child(Some(&page));
 
+    // Helper para instalar e aplicar um tema após download/arquivo.
+    let apply_installed_theme: Rc<dyn Fn(KlyroTheme)> = {
+        let state = state.clone();
+        let rebuild = rebuild_theme_model.clone();
+        let rvt = refresh_visual_theme.clone();
+        let fb = theme_feedback.clone();
+        let theme_row = theme_row.clone();
+        let apply_theme_cb = apply_theme.clone();
+        Rc::new(move |t: KlyroTheme| {
+            let mode = if t.is_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            let id = t.id.clone();
+            {
+                let mut st = state.borrow_mut();
+                st.config.theme_id = Some(id.clone());
+                st.config.theme = mode;
+                st.persist_config();
+            }
+            theme_row.set_selected(match mode {
+                ThemeMode::Dark => 0,
+                ThemeMode::Light => 1,
+                ThemeMode::System => 2,
+            });
+            rebuild(Some(&id));
+            apply_theme_cb(mode);
+            rvt();
+            fb.set_text(&format!("Tema \"{}\" ({}) aplicado!", t.name, t.source.label()));
+            fb.set_visible(true);
+        })
+    };
+
+    // ---- Sinais de aparência & temas ----
     {
         let state = state.clone();
+        let rvt = refresh_visual_theme.clone();
         theme_row.connect_selected_notify(move |r| {
             let mode = match r.selected() {
                 1 => ThemeMode::Light,
@@ -1481,8 +1818,260 @@ pub fn build_settings_content(
                 st.persist_config();
             }
             apply_theme(mode);
+            rvt();
         });
     }
+    {
+        let state = state.clone();
+        let theme_ids = theme_ids.clone();
+        let rvt = refresh_visual_theme.clone();
+        let remove_btn = remove_theme_btn.clone();
+        let sup = suppressing_preset.clone();
+        preset_row.connect_selected_notify(move |r| {
+            if sup.get() {
+                return;
+            }
+            let sel = r.selected() as usize;
+            let chosen = theme_ids.borrow().get(sel).cloned().flatten();
+            {
+                let mut st = state.borrow_mut();
+                st.config.theme_id = chosen.clone();
+                st.persist_config();
+            }
+            let is_installed = chosen.as_deref().is_some_and(|id| {
+                !KlyroTheme::builtins().iter().any(|b| b.id == id)
+            });
+            remove_btn.set_sensitive(is_installed);
+            rvt();
+        });
+    }
+    {
+        let state = state.clone();
+        let rebuild = rebuild_theme_model.clone();
+        let rvt = refresh_visual_theme.clone();
+        let fb = theme_feedback.clone();
+        remove_theme_btn.connect_clicked(move |_| {
+            let cur = state.borrow().config.theme_id.clone();
+            if let Some(id) = cur {
+                let dir = state.borrow().paths.themes_dir.clone();
+                match delete_installed_theme(&dir, &id) {
+                    Ok(_) => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.config.theme_id = None;
+                            st.persist_config();
+                        }
+                        rebuild(None);
+                        rvt();
+                        fb.set_text("Tema removido.");
+                        fb.set_visible(true);
+                    }
+                    Err(e) => {
+                        fb.set_text(&format!("Falha ao remover tema: {e}"));
+                        fb.set_visible(true);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let rvt = refresh_visual_theme.clone();
+        accent_row.connect_selected_notify(move |r| {
+            let hex = match r.selected() {
+                1 => Some("#34d399"),
+                2 => Some("#60a5fa"),
+                3 => Some("#a78bfa"),
+                4 => Some("#f472b6"),
+                5 => Some("#fbbf24"),
+                6 => Some("#f87171"),
+                _ => None,
+            };
+            {
+                let mut st = state.borrow_mut();
+                st.config.accent_color = hex.map(ToString::to_string);
+                st.persist_config();
+            }
+            rvt();
+        });
+    }
+    {
+        let state = state.clone();
+        let entry = store_entry.clone();
+        let fb = theme_feedback.clone();
+        let apply_it = apply_installed_theme.clone();
+        store_install_btn.connect_clicked(move |btn| {
+            let input = entry.text().to_string();
+            if input.trim().is_empty() {
+                fb.set_text("Cole um link da loja do Firefox ou da Chrome Web Store.");
+                fb.set_visible(true);
+                return;
+            }
+            let dir = state.borrow().paths.themes_dir.clone();
+            btn.set_sensitive(false);
+            fb.set_text("Baixando e instalando tema...");
+            fb.set_visible(true);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(super::theme_store::install_from_store(&dir, &input));
+            });
+
+            let btn_c = btn.clone();
+            let fb_c = fb.clone();
+            let apply_c = apply_it.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                match rx.try_recv() {
+                    Ok(Ok(theme)) => {
+                        btn_c.set_sensitive(true);
+                        apply_c(theme);
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        btn_c.set_sensitive(true);
+                        fb_c.set_text(&format!("Falha ao instalar tema: {err}"));
+                        fb_c.set_visible(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        btn_c.set_sensitive(true);
+                        gtk::glib::ControlFlow::Break
+                    }
+                }
+            });
+        });
+    }
+    {
+        let state = state.clone();
+        let fb = theme_feedback.clone();
+        let apply_it = apply_installed_theme.clone();
+        store_file_btn.connect_clicked(move |btn| {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Temas Firefox / Chrome (*.xpi, *.crx, *.zip)"));
+            filter.add_pattern("*.xpi");
+            filter.add_pattern("*.crx");
+            filter.add_pattern("*.zip");
+            let filters = gtk::gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk::FileDialog::builder()
+                .title("Importar tema (.xpi / .crx / .zip)")
+                .filters(&filters)
+                .build();
+            let parent = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let dir = state.borrow().paths.themes_dir.clone();
+            let fb_c = fb.clone();
+            let apply_c = apply_it.clone();
+            dialog.open(parent.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    match super::theme_store::install_from_local_file(&dir, &path) {
+                        Ok(theme) => apply_c(theme),
+                        Err(err) => {
+                            fb_c.set_text(&format!("Falha ao importar tema: {err}"));
+                            fb_c.set_visible(true);
+                        }
+                    }
+                }
+            });
+        });
+    }
+    {
+        let state = state.clone();
+        let entry = ff_search_entry.clone();
+        let results_list = ff_results_list.clone();
+        let fb = theme_feedback.clone();
+        let apply_it = apply_installed_theme.clone();
+        let run_search: Rc<dyn Fn()> = Rc::new(move || {
+            let q = entry.text().to_string();
+            fb.set_text("Buscando temas na loja do Firefox...");
+            fb.set_visible(true);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(super::theme_store::search_firefox_themes(&q));
+            });
+            let list_c = results_list.clone();
+            let fb_c = fb.clone();
+            let st_c = state.clone();
+            let apply_c = apply_it.clone();
+            gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                match rx.try_recv() {
+                    Ok(Ok(items)) => {
+                        while let Some(c) = list_c.first_child() {
+                            list_c.remove(&c);
+                        }
+                        if items.is_empty() {
+                            fb_c.set_text("Nenhum tema encontrado na loja do Firefox.");
+                            list_c.set_visible(false);
+                            return gtk::glib::ControlFlow::Break;
+                        }
+                        fb_c.set_text(&format!("{} temas encontrados na loja do Firefox.", items.len()));
+                        list_c.set_visible(true);
+                        for item in items {
+                            let row = adw::ActionRow::builder()
+                                .title(&item.name)
+                                .subtitle(&item.summary)
+                                .use_markup(false)
+                                .build();
+                            let inst_btn = gtk::Button::with_label("Usar");
+                            inst_btn.set_valign(gtk::Align::Center);
+                            let slug = item.slug.clone();
+                            let dir = st_c.borrow().paths.themes_dir.clone();
+                            let fb_i = fb_c.clone();
+                            let apply_i = apply_c.clone();
+                            inst_btn.connect_clicked(move |b| {
+                                b.set_sensitive(false);
+                                fb_i.set_text("Instalando tema do Firefox...");
+                                fb_i.set_visible(true);
+                                let (itx, irx) = std::sync::mpsc::channel();
+                                let dir_bg = dir.clone();
+                                let slug_bg = slug.clone();
+                                std::thread::spawn(move || {
+                                    let _ = itx.send(super::theme_store::install_from_store(&dir_bg, &slug_bg));
+                                });
+                                let b_c = b.clone();
+                                let fb_i2 = fb_i.clone();
+                                let apply_i2 = apply_i.clone();
+                                gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                                    match irx.try_recv() {
+                                        Ok(Ok(t)) => {
+                                            b_c.set_sensitive(true);
+                                            apply_i2(t);
+                                            gtk::glib::ControlFlow::Break
+                                        }
+                                        Ok(Err(e)) => {
+                                            b_c.set_sensitive(true);
+                                            fb_i2.set_text(&format!("Erro ao instalar: {e}"));
+                                            gtk::glib::ControlFlow::Break
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            b_c.set_sensitive(true);
+                                            gtk::glib::ControlFlow::Break
+                                        }
+                                    }
+                                });
+                            });
+                            row.add_suffix(&inst_btn);
+                            list_c.append(&row);
+                        }
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        fb_c.set_text(&format!("Erro ao buscar na loja do Firefox: {err}"));
+                        gtk::glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => gtk::glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => gtk::glib::ControlFlow::Break,
+                }
+            });
+        });
+        let rs = run_search.clone();
+        ff_search_btn.connect_clicked(move |_| rs());
+        ff_search_entry.connect_activate(move |_| run_search());
+    }
+
     {
         let state = state.clone();
         force_dark_row.connect_active_notify(move |r| {
@@ -1524,7 +2113,8 @@ pub fn build_settings_content(
                     match res {
                         Ok((n, total)) => {
                             row_c.set_subtitle(&format!(
-                                "{total} regras ativas ({n} listas atualizadas)"
+                                "{} regras ativas ({n} listas atualizadas)",
+                                fmt_pt_num(total)
                             ));
                             btn_c.set_label("Atualizar listas");
                         }
@@ -1582,6 +2172,7 @@ pub fn build_settings_content(
             let mut st = state.borrow_mut();
             st.config.restore_session = r.is_active();
             st.persist_config();
+            st.persist_session();
         });
     }
     {
@@ -1618,6 +2209,8 @@ pub fn build_settings_tab_view(
     state: SharedState,
     apply_theme: Rc<dyn Fn(ThemeMode)>,
     apply_block_shorts: Rc<dyn Fn(bool)>,
+    refresh_visual_theme: Rc<dyn Fn()>,
+    on_cache_cleared: Rc<dyn Fn()>,
     open_url: Rc<dyn Fn(String)>,
     on_subtab_changed: Rc<dyn Fn(&str)>,
     ui_scale: f64,
@@ -1631,8 +2224,14 @@ pub fn build_settings_tab_view(
     stack.set_vexpand(true);
     stack.set_hexpand(true);
 
-    let settings_w = build_settings_content(state.clone(), apply_theme, apply_block_shorts);
-    let (hist_w, refresh_hist) = build_history_content(state.clone(), open_url.clone(), None);
+    let settings_w = build_settings_content(
+        state.clone(),
+        apply_theme,
+        apply_block_shorts,
+        refresh_visual_theme,
+    );
+    let (hist_w, refresh_hist) =
+        build_history_content(state.clone(), open_url.clone(), None, Some(on_cache_cleared));
     let (bm_w, refresh_bm) = build_bookmarks_content(state.clone(), open_url, None);
     let (dl_w, refresh_dl) = build_downloads_content(state);
 
@@ -1694,6 +2293,7 @@ pub fn build_settings_tab_view(
         root: root.upcast(),
         stack,
         refresh_all,
+        refresh_downloads: refresh_dl,
     }
 }
 
@@ -1721,7 +2321,7 @@ pub fn show_library_dialog(
         })
     };
     let (bm_w, _) = build_bookmarks_content(state.clone(), open_url.clone(), Some(close_cb.clone()));
-    let (hist_w, _) = build_history_content(state, open_url, Some(close_cb));
+    let (hist_w, _) = build_history_content(state, open_url, Some(close_cb), None);
     stack.add_titled(&bm_w, Some("bookmarks"), "Favoritos");
     stack.add_titled(&hist_w, Some("history"), "Histórico");
     root.append(&stack);
@@ -1748,11 +2348,17 @@ pub fn show_settings_dialog(
     state: SharedState,
     apply_theme: Rc<dyn Fn(ThemeMode)>,
     apply_block_shorts: Rc<dyn Fn(bool)>,
+    refresh_visual_theme: Rc<dyn Fn()>,
 ) {
     let win = make_dialog_window(parent, "Configurações — Klyro", 540, 520);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&adw::HeaderBar::new());
-    root.append(&build_settings_content(state, apply_theme, apply_block_shorts));
+    root.append(&build_settings_content(
+        state,
+        apply_theme,
+        apply_block_shorts,
+        refresh_visual_theme,
+    ));
     win.set_content(Some(&root));
     win.present();
 }

@@ -140,6 +140,7 @@ impl Storage {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS bookmarks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,21 +186,60 @@ impl Storage {
         chrono::Utc::now().timestamp()
     }
 
+    fn escape_like(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if matches!(c, '\\' | '%' | '_') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    fn safe_limit(limit: usize) -> i64 {
+        i64::try_from(limit.min(50_000)).unwrap_or(50_000)
+    }
+
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_recordable_url(url: &str) -> bool {
+        let u = url.trim();
+        if u.is_empty() {
+            return false;
+        }
+        let lower = u.to_ascii_lowercase();
+        !lower.starts_with("about:")
+            && !lower.starts_with("data:")
+            && !lower.starts_with("javascript:")
+            && !lower.starts_with("klyro:")
+            && !lower.starts_with("file:")
+    }
+
     // ---- Favoritos ----
 
     pub fn add_bookmark(&self, url: &str, title: &str, folder: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
+        let conn = self.lock_conn();
+        let existed: bool = conn
+            .query_row(
+                "SELECT 1 FROM bookmarks WHERE url = ?1 LIMIT 1",
+                params![url],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        conn.execute(
             "INSERT INTO bookmarks (url, title, folder, created_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder",
             params![url, title, folder, Self::now_ts()],
         )?;
-        Ok(changed > 0)
+        Ok(!existed)
     }
 
     pub fn insert_bookmark_if_missing(&self, url: &str, title: &str, folder: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "INSERT OR IGNORE INTO bookmarks (url, title, folder, created_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -209,13 +249,13 @@ impl Storage {
     }
 
     pub fn remove_bookmark(&self, url: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
         Ok(changed > 0)
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT 1 FROM bookmarks WHERE url = ?1 LIMIT 1",
             params![url],
@@ -225,12 +265,12 @@ impl Storage {
     }
 
     pub fn list_bookmarks(&self, query: &str) -> Result<Vec<BookmarkEntry>> {
-        let conn = self.conn.lock().unwrap();
-        let pattern = format!("%{}%", query.trim());
+        let conn = self.lock_conn();
+        let pattern = format!("%{}%", Self::escape_like(query.trim()));
         let mut stmt = conn.prepare(
             "SELECT id, url, title, folder, created_at
              FROM bookmarks
-             WHERE url LIKE ?1 OR title LIKE ?1 OR folder LIKE ?1
+             WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\'
              ORDER BY folder ASC, title ASC, created_at DESC",
         )?;
         let rows = stmt
@@ -250,10 +290,10 @@ impl Storage {
     // ---- Histórico ----
 
     pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
-        if url.is_empty() || url.starts_with("about:") || url.starts_with("data:") {
+        if !Self::is_recordable_url(url) {
             return Ok(());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO history (url, title, visit_count, last_visit)
              VALUES (?1, ?2, 1, ?3)
@@ -273,10 +313,11 @@ impl Storage {
         visit_count: i64,
         last_visit: i64,
     ) -> Result<bool> {
-        if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        let lower = url.to_ascii_lowercase();
+        if url.is_empty() || (!lower.starts_with("http://") && !lower.starts_with("https://")) {
             return Ok(false);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "INSERT OR IGNORE INTO history (url, title, visit_count, last_visit)
              VALUES (?1, ?2, ?3, ?4)",
@@ -286,17 +327,17 @@ impl Storage {
     }
 
     pub fn list_history(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
-        let conn = self.conn.lock().unwrap();
-        let pattern = format!("%{}%", query.trim());
+        let conn = self.lock_conn();
+        let pattern = format!("%{}%", Self::escape_like(query.trim()));
         let mut stmt = conn.prepare(
             "SELECT id, url, title, visit_count, last_visit
              FROM history
-             WHERE url LIKE ?1 OR title LIKE ?1
+             WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
              ORDER BY last_visit DESC
              LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map(params![pattern, limit as i64], |row| {
+            .query_map(params![pattern, Self::safe_limit(limit)], |row| {
                 Ok(HistoryEntry {
                     id: row.get(0)?,
                     url: row.get(1)?,
@@ -316,7 +357,7 @@ impl Storage {
 
     /// Remove entradas do histórico dentro do intervalo escolhido e retorna quantas foram apagadas.
     pub fn clear_history_range(&self, range: HistoryClearRange) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let deleted = match range.cutoff_ts(Self::now_ts()) {
             Some(cutoff) => conn.execute(
                 "DELETE FROM history WHERE last_visit >= ?1",
@@ -331,14 +372,15 @@ impl Storage {
     /// favoritos e histórico local ordenados por relevância e frequência.
     pub fn suggest_urls(&self, query: &str, limit: usize) -> Vec<UrlSuggestion> {
         let q = query.trim().to_ascii_lowercase();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut out: Vec<UrlSuggestion> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let lim = Self::safe_limit(limit);
 
         if q.is_empty() {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT url, title FROM history ORDER BY visit_count DESC, last_visit DESC LIMIT ?1",
-            ) && let Ok(rows) = stmt.query_map(params![limit as i64], |r| {
+            ) && let Ok(rows) = stmt.query_map(params![lim], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 for row in rows.flatten() {
@@ -354,21 +396,24 @@ impl Storage {
             return out;
         }
 
-        let like = format!("%{q}%");
-        let prefix_https = format!("https://{q}%");
-        let prefix_www = format!("https://www.{q}%");
+        let escaped = Self::escape_like(&q);
+        let like = format!("%{escaped}%");
+        let prefix_https = format!("https://{escaped}%");
+        let prefix_http = format!("http://{escaped}%");
+        let prefix_www = format!("https://www.{escaped}%");
 
         // Favoritos primeiro (alta relevância).
         if let Ok(mut stmt) = conn.prepare(
             "SELECT url, title FROM bookmarks
-             WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1
+             WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
              ORDER BY
-               CASE WHEN lower(url) LIKE ?2 OR lower(url) LIKE ?3 THEN 0 ELSE 1 END,
+               CASE WHEN lower(url) LIKE ?2 ESCAPE '\\' OR lower(url) LIKE ?3 ESCAPE '\\' OR lower(url) LIKE ?4 ESCAPE '\\' THEN 0 ELSE 1 END,
                length(url) ASC
-             LIMIT ?4",
-        ) && let Ok(rows) = stmt.query_map(params![like, prefix_https, prefix_www, limit as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
+             LIMIT ?5",
+        ) && let Ok(rows) = stmt.query_map(
+            params![like, prefix_https, prefix_http, prefix_www, lim],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) {
             for row in rows.flatten() {
                 if seen.insert(row.0.clone()) {
                     out.push(UrlSuggestion {
@@ -381,20 +426,19 @@ impl Storage {
         }
 
         if out.len() < limit {
-            let remaining = (limit - out.len()) as i64;
+            let remaining = Self::safe_limit(limit.saturating_sub(out.len()).saturating_mul(2));
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT url, title FROM history
-                 WHERE lower(url) LIKE ?1 OR lower(title) LIKE ?1
+                 WHERE lower(url) LIKE ?1 ESCAPE '\\' OR lower(title) LIKE ?1 ESCAPE '\\'
                  ORDER BY
-                   CASE WHEN lower(url) LIKE ?2 OR lower(url) LIKE ?3 THEN 0 ELSE 1 END,
+                   CASE WHEN lower(url) LIKE ?2 ESCAPE '\\' OR lower(url) LIKE ?3 ESCAPE '\\' OR lower(url) LIKE ?4 ESCAPE '\\' THEN 0 ELSE 1 END,
                    visit_count DESC,
                    last_visit DESC
-                 LIMIT ?4",
-            ) && let Ok(rows) =
-                stmt.query_map(params![like, prefix_https, prefix_www, remaining * 2], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-            {
+                 LIMIT ?5",
+            ) && let Ok(rows) = stmt.query_map(
+                params![like, prefix_https, prefix_http, prefix_www, remaining],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            ) {
                 for row in rows.flatten() {
                     if out.len() >= limit {
                         break;
@@ -416,7 +460,7 @@ impl Storage {
     // ---- Downloads ----
 
     pub fn add_download(&self, url: &str, file_path: &str, total_bytes: i64) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO downloads (url, file_path, received_bytes, total_bytes, status, started_at)
              VALUES (?1, ?2, 0, ?3, 'in_progress', ?4)",
@@ -432,7 +476,7 @@ impl Storage {
         total_bytes: i64,
         status: DownloadStatus,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE downloads SET received_bytes = ?1, total_bytes = ?2, status = ?3 WHERE id = ?4",
             params![received_bytes, total_bytes, status.as_str(), id],
@@ -441,15 +485,15 @@ impl Storage {
     }
 
     pub fn list_downloads(&self, limit: usize) -> Result<Vec<DownloadEntry>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, url, file_path, received_bytes, total_bytes, status, started_at
              FROM downloads
-             ORDER BY started_at DESC
+             ORDER BY started_at DESC, id DESC
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit as i64], |row| {
+            .query_map(params![Self::safe_limit(limit)], |row| {
                 let status_raw: String = row.get(5)?;
                 Ok(DownloadEntry {
                     id: row.get(0)?,
@@ -466,7 +510,7 @@ impl Storage {
     }
 
     pub fn clear_completed_downloads(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM downloads WHERE status != 'in_progress'", [])?;
         Ok(())
     }
@@ -474,7 +518,7 @@ impl Storage {
     // ---- Sessão ----
 
     pub fn save_session(&self, tabs: &[SessionTab]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM session_tabs", [])?;
         for tab in tabs {
@@ -495,7 +539,7 @@ impl Storage {
     }
 
     pub fn load_session(&self) -> Result<Vec<SessionTab>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT position, url, title, pinned, active
              FROM session_tabs

@@ -1,8 +1,9 @@
-use crate::url_bar::extract_host;
+use crate::url_bar::{extract_host, extract_origin};
 use crate::vault::PasswordVault;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::process::Command;
+use zeroize::Zeroizing;
 
 /// Cliente CLI Bitwarden/Vaultwarden detectado no sistema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub struct BitwardenEntry {
     pub name: String,
     pub username: String,
     pub folder: String,
+    pub uris: Vec<String>,
 }
 
 /// Entrada completa retornada por `rbw get <id> --raw` (ou `bw list items`).
@@ -65,16 +67,34 @@ pub struct BitwardenSecret {
 }
 
 fn has_binary(name: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {name} >/dev/null 2>&1"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = candidate.metadata()
+                    && (meta.permissions().mode() & 0o111) != 0
+                {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 static BW_SESSION: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
+static BW_LOCKED_EXPLICITLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn bw_session_store() -> &'static std::sync::Mutex<Option<String>> {
     BW_SESSION.get_or_init(|| std::sync::Mutex::new(None))
@@ -87,10 +107,16 @@ fn current_bw_session() -> Option<String> {
     {
         return Some(s.clone());
     }
+    if BW_LOCKED_EXPLICITLY.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     std::env::var("BW_SESSION").ok().filter(|s| !s.is_empty())
 }
 
 fn set_bw_session(session: Option<String>) {
+    if session.is_some() {
+        BW_LOCKED_EXPLICITLY.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Ok(mut g) = bw_session_store().lock() {
         *g = session;
     }
@@ -218,12 +244,26 @@ pub fn bitwarden_unlock() -> Result<()> {
 pub fn bitwarden_lock() -> Result<()> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let _ = Command::new("rbw").arg("lock").output();
+            let out = Command::new("rbw")
+                .arg("lock")
+                .output()
+                .context("Falha ao executar rbw lock")?;
+            if !out.status.success() {
+                bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+            }
             Ok(())
         }
         BitwardenBackend::Bw => {
+            BW_LOCKED_EXPLICITLY.store(true, std::sync::atomic::Ordering::Relaxed);
             set_bw_session(None);
-            let _ = bw_command().arg("lock").output();
+            let out = Command::new("bw")
+                .env("BW_NOINTERACTION", "true")
+                .arg("lock")
+                .output()
+                .context("Falha ao executar bw lock")?;
+            if !out.status.success() {
+                bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+            }
             Ok(())
         }
         BitwardenBackend::None => bail!("Bitwarden CLI não instalado."),
@@ -275,10 +315,11 @@ pub fn bitwarden_list(query: &str) -> Result<Vec<BitwardenEntry>> {
                 .args(["list", "items"])
                 .output()
                 .context("Falha ao executar bw list items")?;
+            let stdout = Zeroizing::new(out.stdout);
             if !out.status.success() {
                 bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            parse_bw_list(&out.stdout)?
+            parse_bw_list(&stdout)?
         }
         BitwardenBackend::None => bail!("Instale o cliente `rbw` (ex.: sudo pacman -S rbw)."),
     };
@@ -293,6 +334,36 @@ pub fn bitwarden_list(query: &str) -> Result<Vec<BitwardenEntry>> {
             e.name.to_ascii_lowercase().contains(&q)
                 || e.username.to_ascii_lowercase().contains(&q)
                 || e.folder.to_ascii_lowercase().contains(&q)
+                || e.uris.iter().any(|u| {
+                    extract_host(u)
+                        .map(|h| h == q || h.ends_with(&format!(".{q}")))
+                        .unwrap_or_else(|| u.to_ascii_lowercase().contains(&q))
+                })
+        })
+        .collect())
+}
+
+/// Lista logins cujo host/origem em `uris` combine com `page_url` (proteção anti-phishing).
+/// Para URLs sem host (`about:blank`, `file://`, `klyro://`), retorna lista vazia.
+pub fn bitwarden_list_for_url(page_url: &str) -> Result<Vec<BitwardenEntry>> {
+    let Some(host) = extract_host(page_url) else {
+        return Ok(Vec::new());
+    };
+    let target = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let entries = bitwarden_list("")?;
+    Ok(entries
+        .into_iter()
+        .filter(|e| {
+            if !e.uris.is_empty() {
+                e.uris.iter().any(|u| {
+                    extract_host(u).is_some_and(|uh| {
+                        let uh_norm = uh.strip_prefix("www.").unwrap_or(&uh);
+                        uh_norm == target || uh_norm.ends_with(&format!(".{target}"))
+                    })
+                })
+            } else {
+                e.name.to_ascii_lowercase().contains(&target)
+            }
         })
         .collect())
 }
@@ -302,23 +373,29 @@ pub fn bitwarden_get_password(id: &str) -> Result<String> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
             let out = Command::new("rbw")
-                .args(["get", id])
+                .args(["get", "--", id])
                 .output()
                 .context("Falha ao executar rbw get")?;
+            let stdout = Zeroizing::new(out.stdout);
             if !out.status.success() {
                 bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
+            Ok(String::from_utf8_lossy(&stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string())
         }
         BitwardenBackend::Bw => {
             let out = bw_command()
-                .args(["get", "password", id])
+                .args(["get", "password", "--", id])
                 .output()
                 .context("Falha ao executar bw get password")?;
+            let stdout = Zeroizing::new(out.stdout);
             if !out.status.success() {
                 bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            Ok(String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string())
+            Ok(String::from_utf8_lossy(&stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string())
         }
         BitwardenBackend::None => bail!("Instale o cliente `rbw` (ex.: sudo pacman -S rbw)."),
     }
@@ -329,23 +406,25 @@ pub fn bitwarden_get_secret(id: &str) -> Result<BitwardenSecret> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
             let out = Command::new("rbw")
-                .args(["get", "--raw", id])
+                .args(["get", "--raw", "--", id])
                 .output()
                 .context("Falha ao executar rbw get --raw")?;
+            let stdout = Zeroizing::new(out.stdout);
             if !out.status.success() {
                 bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            parse_rbw_raw_item(&out.stdout)
+            parse_rbw_raw_item(&stdout)
         }
         BitwardenBackend::Bw => {
             let out = bw_command()
-                .args(["get", "item", id])
+                .args(["get", "item", "--", id])
                 .output()
                 .context("Falha ao executar bw get item")?;
+            let stdout = Zeroizing::new(out.stdout);
             if !out.status.success() {
                 bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            parse_bw_item(&out.stdout)
+            parse_bw_item(&stdout)
         }
         BitwardenBackend::None => bail!("Instale o cliente `rbw` (ex.: sudo pacman -S rbw)."),
     }
@@ -368,15 +447,15 @@ pub fn import_bitwarden_into_local_vault(vault: &mut PasswordVault) -> Result<(u
         let origin = secret
             .uris
             .iter()
-            .find(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .cloned()
-            .unwrap_or_else(|| {
-                if secret.name.contains('.') {
-                    format!("https://{}", secret.name.trim())
-                } else {
-                    secret.name.clone()
-                }
+            .find_map(|u| extract_origin(u))
+            .or_else(|| {
+                let candidate = format!("https://{}", secret.name.trim());
+                extract_origin(&candidate)
             });
+        let Some(origin) = origin else {
+            skipped += 1;
+            continue;
+        };
         match vault.upsert(&origin, &secret.username, &secret.password, "Importado do Bitwarden") {
             Ok(_) => added += 1,
             Err(_) => skipped += 1,
@@ -386,7 +465,7 @@ pub fn import_bitwarden_into_local_vault(vault: &mut PasswordVault) -> Result<(u
 }
 
 /// Importa credenciais lidas do Firefox direto para o Bitwarden oficial (`bw import firefoxcsv`)
-/// usando arquivo temporário em RAM (`$XDG_RUNTIME_DIR`, permissão `0600`) sobrescrito e apagado logo em seguida.
+/// usando arquivo temporário único (`O_EXCL`, permissão `0600`) sobrescrito e removido via RAII.
 pub fn import_entries_into_bitwarden(entries: &[(String, String, String)]) -> Result<usize> {
     if entries.is_empty() {
         return Ok(0);
@@ -396,13 +475,13 @@ pub fn import_entries_into_bitwarden(entries: &[(String, String, String)]) -> Re
     }
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let tmp_csv = runtime_dir.join(format!("klyro_bw_import_{}.csv", std::process::id()));
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR indisponível para criar CSV temporário seguro"))?;
 
     // Serializa no formato oficial esperado por `bw import firefoxcsv`.
-    let mut csv_bytes = Vec::new();
+    let mut csv_bytes = Zeroizing::new(Vec::new());
     {
-        let mut wtr = csv::Writer::from_writer(&mut csv_bytes);
+        let mut wtr = csv::Writer::from_writer(&mut *csv_bytes);
         wtr.write_record(["url", "username", "password", "httpRealm", "formActionOrigin", "guid", "timeCreated", "timeLastUsed", "timePasswordChanged"])?;
         for (url, user, pass) in entries {
             wtr.write_record([url.as_str(), user.as_str(), pass.as_str(), "", url.as_str(), "", "", "", ""])?;
@@ -410,33 +489,48 @@ pub fn import_entries_into_bitwarden(entries: &[(String, String, String)]) -> Re
         wtr.flush()?;
     }
 
-    // Cria com permissão 0600 apenas para o usuário atual.
+    let tmp_file = tempfile::Builder::new()
+        .prefix("klyro_bw_")
+        .suffix(".csv")
+        .tempfile_in(&runtime_dir)
+        .context("Falha ao criar arquivo temporário seguro")?;
+    let tmp_path = tmp_file.path().to_path_buf();
+    let zero_len = csv_bytes.len();
+    struct WipeGuard {
+        path: std::path::PathBuf,
+        len: usize,
+    }
+    impl Drop for WipeGuard {
+        fn drop(&mut self) {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                use std::io::Write;
+                let _ = f.write_all(&vec![0u8; self.len]);
+                let _ = f.sync_all();
+            }
+        }
+    }
+    let _wipe = WipeGuard {
+        path: tmp_path.clone(),
+        len: zero_len,
+    };
+
     {
         use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
         }
-        let mut f = opts.open(&tmp_csv)?;
+        let mut f = tmp_file.as_file();
         f.write_all(&csv_bytes)?;
         f.sync_all()?;
     }
 
-    let import_res = bw_command()
+    let out = bw_command()
         .args(["import", "firefoxcsv"])
-        .arg(&tmp_csv)
+        .arg(&tmp_path)
         .output()
-        .context("Falha ao executar bw import firefoxcsv");
-
-    // Sobrescreve com zeros e remove o arquivo temporário imediatamente.
-    let zero_len = csv_bytes.len();
-    let _ = std::fs::write(&tmp_csv, vec![0u8; zero_len]);
-    let _ = std::fs::remove_file(&tmp_csv);
-
-    let out = import_res?;
+        .context("Falha ao executar bw import firefoxcsv")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -471,6 +565,7 @@ pub fn parse_rbw_list(raw: &str) -> Vec<BitwardenEntry> {
                 name,
                 username,
                 folder,
+                uris: Vec::new(),
             })
         })
         .collect()
@@ -491,12 +586,12 @@ struct RbwRawData {
     username: Option<String>,
     password: Option<String>,
     #[serde(default)]
-    uris: Vec<RbwRawUri>,
+    uris: Option<Vec<RbwRawUri>>,
 }
 
 #[derive(Deserialize)]
 struct RbwRawUri {
-    uri: String,
+    uri: Option<String>,
 }
 
 pub fn parse_rbw_raw_item(bytes: &[u8]) -> Result<BitwardenSecret> {
@@ -506,7 +601,13 @@ pub fn parse_rbw_raw_item(bytes: &[u8]) -> Result<BitwardenSecret> {
         name: item.name,
         username: item.data.username.unwrap_or_default(),
         password: item.data.password.unwrap_or_default(),
-        uris: item.data.uris.into_iter().map(|u| u.uri).collect(),
+        uris: item
+            .data
+            .uris
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|u| u.uri)
+            .collect(),
     })
 }
 
@@ -525,7 +626,7 @@ struct BwLogin {
     username: Option<String>,
     password: Option<String>,
     #[serde(default)]
-    uris: Vec<BwUri>,
+    uris: Option<Vec<BwUri>>,
 }
 
 #[derive(Deserialize)]
@@ -544,6 +645,12 @@ pub fn parse_bw_list(bytes: &[u8]) -> Result<Vec<BitwardenEntry>> {
                 name: i.name,
                 username: login.username.unwrap_or_default(),
                 folder: String::new(),
+                uris: login
+                    .uris
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|u| u.uri)
+                    .collect(),
             })
         })
         .collect())
@@ -554,14 +661,19 @@ pub fn parse_bw_item(bytes: &[u8]) -> Result<BitwardenSecret> {
     let login = item.login.unwrap_or(BwLogin {
         username: None,
         password: None,
-        uris: Vec::new(),
+        uris: None,
     });
     Ok(BitwardenSecret {
         id: item.id,
         name: item.name,
         username: login.username.unwrap_or_default(),
         password: login.password.unwrap_or_default(),
-        uris: login.uris.into_iter().filter_map(|u| u.uri).collect(),
+        uris: login
+            .uris
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|u| u.uri)
+            .collect(),
     })
 }
 

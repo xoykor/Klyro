@@ -3,10 +3,11 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -103,12 +104,20 @@ impl PasswordVault {
     }
 
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.vault_file.parent() {
-            fs::create_dir_all(parent)?;
+        self.save_entries(&self.entries)
+    }
+
+    fn save_entries(&self, entries: &[PasswordEntry]) -> Result<()> {
+        let parent = self
+            .vault_file
+            .parent()
+            .ok_or_else(|| anyhow!("Caminho do cofre sem diretório pai"))?;
+        fs::create_dir_all(parent)?;
+        #[derive(Serialize)]
+        struct VaultPayloadRef<'a> {
+            entries: &'a [PasswordEntry],
         }
-        let payload = VaultPayload {
-            entries: self.entries.clone(),
-        };
+        let payload = VaultPayloadRef { entries };
         let plaintext = Zeroizing::new(serde_json::to_vec(&payload)?);
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::rng().fill_bytes(&mut nonce_bytes);
@@ -123,14 +132,19 @@ impl PasswordVault {
         blob.extend_from_slice(&nonce_bytes);
         blob.extend_from_slice(&ciphertext);
 
-        let tmp_path = self.vault_file.with_extension("bin.tmp");
-        fs::write(&tmp_path, &blob)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("vault.")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
         }
-        fs::rename(&tmp_path, &self.vault_file)?;
+        tmp.write_all(&blob)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.vault_file)
+            .map_err(|e| anyhow!("Falha ao gravar cofre {}: {}", self.vault_file.display(), e.error))?;
         Ok(())
     }
 
@@ -178,34 +192,39 @@ impl PasswordVault {
         let now = chrono::Utc::now().timestamp();
         let user = username.trim().to_string();
 
-        if let Some(existing) = self
-            .entries
+        let mut next = self.entries.clone();
+        let created = if let Some(existing) = next
             .iter_mut()
             .find(|e| e.origin.eq_ignore_ascii_case(&origin) && e.username == user)
         {
+            existing.password.zeroize();
             existing.password = password.to_string();
             if !notes.is_empty() {
                 existing.notes = notes.to_string();
             }
             existing.updated_at = now;
-            self.save()?;
-            return Ok(false);
+            false
+        } else {
+            let mut id_bytes = [0u8; 12];
+            rand::rng().fill_bytes(&mut id_bytes);
+            let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id_bytes);
+            next.push(PasswordEntry {
+                id,
+                origin,
+                username: user,
+                password: password.to_string(),
+                notes: notes.to_string(),
+                created_at: now,
+                updated_at: now,
+            });
+            true
+        };
+        self.save_entries(&next)?;
+        for mut old in self.entries.drain(..) {
+            old.zeroize();
         }
-
-        let mut id_bytes = [0u8; 12];
-        rand::rng().fill_bytes(&mut id_bytes);
-        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id_bytes);
-        self.entries.push(PasswordEntry {
-            id,
-            origin,
-            username: user,
-            password: password.to_string(),
-            notes: notes.to_string(),
-            created_at: now,
-            updated_at: now,
-        });
-        self.save()?;
-        Ok(true)
+        self.entries = next;
+        Ok(created)
     }
 
     /// Importa várias credenciais de uma só vez, salvando em disco apenas ao final.
@@ -214,16 +233,17 @@ impl PasswordVault {
         let mut added = 0usize;
         let mut skipped = 0usize;
         let now = chrono::Utc::now().timestamp();
+        let mut next = self.entries.clone();
 
-        for (raw_origin, username, password) in incoming {
+        for (raw_origin, raw_username, password) in incoming {
             let origin = extract_origin(&raw_origin)
                 .unwrap_or_else(|| raw_origin.trim().trim_end_matches('/').to_string());
+            let username = raw_username.trim().to_string();
             if origin.is_empty() || password.is_empty() {
                 skipped += 1;
                 continue;
             }
-            let exists = self
-                .entries
+            let exists = next
                 .iter()
                 .any(|e| e.origin.eq_ignore_ascii_case(&origin) && e.username == username);
             if exists {
@@ -233,7 +253,7 @@ impl PasswordVault {
             let mut id_bytes = [0u8; 12];
             rand::rng().fill_bytes(&mut id_bytes);
             let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id_bytes);
-            self.entries.push(PasswordEntry {
+            next.push(PasswordEntry {
                 id,
                 origin,
                 username,
@@ -246,37 +266,59 @@ impl PasswordVault {
         }
 
         if added > 0 {
-            self.save()?;
+            self.save_entries(&next)?;
+            for mut old in self.entries.drain(..) {
+                old.zeroize();
+            }
+            self.entries = next;
+        } else {
+            for mut e in next {
+                e.zeroize();
+            }
         }
         Ok((added, skipped))
     }
 
     pub fn remove_by_id(&mut self, id: &str) -> Result<bool> {
-        let before = self.entries.len();
-        self.entries.retain(|e| e.id != id);
-        let removed = self.entries.len() < before;
-        if removed {
-            self.save()?;
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return Ok(false);
+        };
+        let mut next = self.entries.clone();
+        let mut removed_entry = next.remove(pos);
+        removed_entry.zeroize();
+        self.save_entries(&next)?;
+        let mut old_entry = self.entries.remove(pos);
+        old_entry.zeroize();
+        for mut e in next {
+            e.zeroize();
         }
-        Ok(removed)
+        Ok(true)
     }
 }
 
-/// Gera uma senha forte aleatória com letras maiúsculas, minúsculas, dígitos e símbolos.
+/// Gera uma senha forte aleatória sem viés de módulo usando letras, dígitos e símbolos.
 pub fn generate_password(length: usize) -> String {
     const ALPHABET: &[u8] =
         b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*-_=+?";
     let len = length.clamp(12, 64);
-    let mut bytes = vec![0u8; len];
-    rand::rng().fill_bytes(&mut bytes);
-    bytes
-        .into_iter()
-        .map(|b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+    let mut rng = rand::rng();
+    (0..len)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
 }
 
 /// Obtém ou cria a chave mestra de 32 bytes diretamente no KWallet / Secret Service (`org.freedesktop.secrets`).
 fn fetch_or_create_kwallet_key() -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    // Evita panic caso seja chamado dentro de um contexto Tokio já ativo.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::spawn(fetch_or_create_kwallet_key_blocking)
+            .join()
+            .map_err(|_| anyhow!("Thread do KWallet encerrou inesperadamente"))?;
+    }
+    fetch_or_create_kwallet_key_blocking()
+}
+
+fn fetch_or_create_kwallet_key_blocking() -> Result<Zeroizing<[u8; KEY_LEN]>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -304,14 +346,20 @@ fn fetch_or_create_kwallet_key() -> Result<Zeroizing<[u8; KEY_LEN]>> {
         let items = collection.search_items(&attrs).await?;
         if let Some(item) = items.first() {
             let secret = item.secret().await?;
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(secret.as_bytes())
-                .context("Chave armazenada no KWallet está em formato inválido")?;
-            if decoded.len() == KEY_LEN {
-                let mut key = Zeroizing::new([0u8; KEY_LEN]);
-                key.copy_from_slice(&decoded);
-                return Ok(key);
+            let decoded = Zeroizing::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(secret.as_bytes())
+                    .context("Chave armazenada no KWallet está em formato inválido")?,
+            );
+            if decoded.len() != KEY_LEN {
+                return Err(anyhow!(
+                    "Chave existente no KWallet tem tamanho inesperado ({} bytes); operação abortada para proteger vault.bin.",
+                    decoded.len()
+                ));
             }
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
+            key.copy_from_slice(&decoded);
+            return Ok(key);
         }
 
         let mut key = Zeroizing::new([0u8; KEY_LEN]);

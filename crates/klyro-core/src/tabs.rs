@@ -98,6 +98,7 @@ impl TabManager {
     pub fn create_tab(&mut self, url: String, pinned: bool, incognito: bool, activate: bool) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
+        let pinned = pinned && !incognito;
         let entry = TabEntry {
             id,
             url,
@@ -131,13 +132,17 @@ impl TabManager {
     }
 
     pub fn set_active(&mut self, id: TabId) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return false;
+        }
+        let now = Instant::now();
         if let Some(prev) = self.active_id
             && let Some(tab) = self.get_mut(prev)
         {
-            tab.last_active = Instant::now();
+            tab.last_active = now;
         }
         if let Some(tab) = self.get_mut(id) {
-            tab.last_active = Instant::now();
+            tab.last_active = now;
             tab.hibernated = false;
             self.active_id = Some(id);
             true
@@ -160,7 +165,7 @@ impl TabManager {
     pub fn close_tab(&mut self, id: TabId) -> Option<TabEntry> {
         let pos = self.tabs.iter().position(|t| t.id == id)?;
         let removed = self.tabs.remove(pos);
-        if !removed.incognito && !removed.url.is_empty() {
+        if !removed.incognito && !removed.url.is_empty() && removed.url != "about:blank" {
             self.closed_tabs.push(removed.clone());
             if self.closed_tabs.len() > 25 {
                 self.closed_tabs.remove(0);
@@ -204,8 +209,12 @@ impl TabManager {
             blocked_count: 0,
             last_active: Instant::now(),
         };
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
         if let Some(pos) = self.tabs.iter().position(|t| t.id == after_id) {
-            let insert_at = (pos + 1).min(self.tabs.len());
+            let mut insert_at = (pos + 1).min(self.tabs.len());
+            if !pinned && insert_at < pinned_count {
+                insert_at = pinned_count;
+            }
             self.tabs.insert(insert_at, entry);
         } else {
             self.tabs.push(entry);
@@ -260,43 +269,131 @@ impl TabManager {
         true
     }
 
-    pub fn count_duplicate_tabs(&self) -> usize {
-        let mut seen = std::collections::HashSet::new();
-        let mut dupes = 0usize;
-        for t in &self.tabs {
-            let key = t.url.trim_end_matches('/').to_ascii_lowercase();
-            if !key.is_empty() && !seen.insert(key) {
-                dupes += 1;
-            }
+    fn dedup_key(tab: &TabEntry) -> Option<(bool, String)> {
+        let u = tab.url.trim();
+        if u.is_empty() || u == "about:blank" || u.starts_with("klyro://") {
+            return None;
         }
-        dupes
+        let normalized = if let Ok(parsed) = url::Url::parse(u) {
+            let mut s = format!("{}://{}", parsed.scheme().to_ascii_lowercase(), parsed.host_str().unwrap_or("").to_ascii_lowercase());
+            if let Some(port) = parsed.port() {
+                s.push_str(&format!(":{port}"));
+            }
+            let path = parsed.path();
+            if path != "/" || parsed.query().is_some() {
+                s.push_str(path);
+            }
+            if let Some(q) = parsed.query() {
+                s.push('?');
+                s.push_str(q);
+            }
+            s
+        } else {
+            u.to_string()
+        };
+        Some((tab.incognito, normalized))
     }
 
-    pub fn close_duplicate_tabs(&mut self) -> Vec<TabId> {
-        let mut seen = std::collections::HashSet::new();
-        let mut to_close = Vec::new();
+    fn collect_duplicate_ids(&self) -> Vec<TabId> {
+        let active = self.active_id;
+        let mut by_key: std::collections::HashMap<(bool, String), Vec<TabId>> =
+            std::collections::HashMap::new();
+        let mut order: Vec<(bool, String)> = Vec::new();
         for t in &self.tabs {
-            let key = t.url.trim_end_matches('/').to_ascii_lowercase();
-            if !key.is_empty() && !seen.insert(key) {
-                to_close.push(t.id);
-            }
+            let Some(key) = Self::dedup_key(t) else {
+                continue;
+            };
+            let list = by_key.entry(key.clone()).or_insert_with(|| {
+                order.push(key);
+                Vec::new()
+            });
+            list.push(t.id);
         }
-        for &id in &to_close {
-            self.close_tab(id);
+        let mut to_close = Vec::new();
+        for key in order {
+            let ids = &by_key[&key];
+            if ids.len() <= 1 {
+                continue;
+            }
+            // Preserva preferencialmente aba fixada, com áudio ou ativa.
+            let keep = ids
+                .iter()
+                .copied()
+                .find(|&id| self.get(id).is_some_and(|t| t.pinned))
+                .or_else(|| {
+                    ids.iter()
+                        .copied()
+                        .find(|&id| self.get(id).is_some_and(|t| t.is_audible))
+                })
+                .or_else(|| ids.iter().copied().find(|&id| active == Some(id)))
+                .unwrap_or(ids[0]);
+            for &id in ids {
+                if id != keep && self.get(id).is_some_and(|t| !t.pinned) {
+                    to_close.push(id);
+                }
+            }
         }
         to_close
     }
 
+    fn close_batch(&mut self, to_close: &[TabId]) {
+        if to_close.is_empty() {
+            return;
+        }
+        let close_set: std::collections::HashSet<TabId> = to_close.iter().copied().collect();
+        let prev_active_pos = self
+            .active_id
+            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid));
+        let active_removed = self.active_id.is_some_and(|aid| close_set.contains(&aid));
+
+        let mut remaining = Vec::with_capacity(self.tabs.len());
+        for tab in self.tabs.drain(..) {
+            if close_set.contains(&tab.id) {
+                if !tab.incognito && !tab.url.is_empty() && tab.url != "about:blank" {
+                    self.closed_tabs.push(tab);
+                    if self.closed_tabs.len() > 25 {
+                        self.closed_tabs.remove(0);
+                    }
+                }
+            } else {
+                remaining.push(tab);
+            }
+        }
+        self.tabs = remaining;
+
+        if active_removed {
+            self.active_id = if self.tabs.is_empty() {
+                None
+            } else {
+                let idx = prev_active_pos.unwrap_or(0).min(self.tabs.len() - 1);
+                self.tabs[idx].last_active = Instant::now();
+                self.tabs[idx].hibernated = false;
+                Some(self.tabs[idx].id)
+            };
+        }
+    }
+
+    pub fn count_duplicate_tabs(&self) -> usize {
+        self.collect_duplicate_ids().len()
+    }
+
+    pub fn close_duplicate_tabs(&mut self) -> Vec<TabId> {
+        let to_close = self.collect_duplicate_ids();
+        self.close_batch(&to_close);
+        to_close
+    }
+
     pub fn close_other_tabs(&mut self, keep_id: TabId) -> Vec<TabId> {
+        if !self.tabs.iter().any(|t| t.id == keep_id) {
+            return Vec::new();
+        }
         let to_close: Vec<TabId> = self
             .tabs
             .iter()
             .filter(|t| t.id != keep_id && !t.pinned)
             .map(|t| t.id)
             .collect();
-        for &id in &to_close {
-            self.close_tab(id);
-        }
+        self.close_batch(&to_close);
         to_close
     }
 
@@ -309,9 +406,7 @@ impl TabManager {
             .filter(|t| !t.pinned)
             .map(|t| t.id)
             .collect();
-        for &id in &to_close {
-            self.close_tab(id);
-        }
+        self.close_batch(&to_close);
         to_close
     }
 
@@ -332,6 +427,8 @@ impl TabManager {
         if let Some(tab) = self.get_mut(id)
             && !tab.hibernated
             && !tab.is_audible
+            && !tab.incognito
+            && !tab.pinned
         {
             tab.hibernated = true;
             tab.is_loading = false;

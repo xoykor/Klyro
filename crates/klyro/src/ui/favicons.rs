@@ -7,16 +7,19 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_IN_FLIGHT: usize = 4;
+const FAIL_TTL: Duration = Duration::from_secs(300);
 
 /// Cache em memória + disco para ícones reais dos sites (favicons) sem travar a UI.
 pub struct FaviconCache {
     cache_dir: PathBuf,
     textures: HashMap<String, gdk::Texture>,
     in_flight: HashSet<String>,
-    failed: HashSet<String>,
-    tx: Sender<(String, Option<Vec<u8>>)>,
-    rx: Receiver<(String, Option<Vec<u8>>)>,
+    failed: HashMap<String, Instant>,
+    tx: Sender<(String, String, Option<Vec<u8>>)>,
+    rx: Receiver<(String, String, Option<Vec<u8>>)>,
 }
 
 impl FaviconCache {
@@ -28,10 +31,15 @@ impl FaviconCache {
             cache_dir,
             textures: HashMap::new(),
             in_flight: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
             tx,
             rx,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.failed.clear();
     }
 
     fn key_hash(key: &str) -> String {
@@ -53,38 +61,54 @@ impl FaviconCache {
             let host = extract_host(page_url).unwrap_or_else(|| ico.to_string());
             return Some((host, ico.to_string()));
         }
-        let host = extract_host(page_url)?;
+        let parsed = url::Url::parse(page_url).ok()?;
+        let scheme = parsed.scheme();
+        if scheme != "http" && scheme != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
         if host.is_empty() {
             return None;
         }
-        Some((host.clone(), format!("https://{host}/favicon.ico")))
+        let origin = match parsed.port() {
+            Some(p) => format!("{scheme}://{host}:{p}"),
+            None => format!("{scheme}://{host}"),
+        };
+        Some((host, format!("{origin}/favicon.ico")))
     }
 
-    /// Retorna o ícone se já estiver pronto em memória/disco; senão dispara busca assíncrona.
+    /// Retorna o ícone se já estiver pronto em memória/disco; senão dispara busca assíncrona limitada.
     pub fn get_or_fetch(&mut self, page_url: &str, favicon_url: Option<&str>) -> Option<gdk::Texture> {
         let (host_key, download_url) = Self::key_for_tab(page_url, favicon_url)?;
         if let Some(tex) = self.textures.get(&host_key) {
             return Some(tex.clone());
         }
-
-        let disk_path = self.cache_dir.join(Self::key_hash(&host_key));
-        if let Ok(bytes) = fs::read(&disk_path)
-            && !bytes.is_empty()
-            && let Some(tex) = Self::decode_texture(&bytes)
-        {
-            self.textures.insert(host_key, tex.clone());
-            return Some(tex);
+        if self.in_flight.contains(&host_key) {
+            return None;
         }
-
-        if self.in_flight.contains(&host_key) || self.failed.contains(&host_key) {
+        if let Some(&failed_at) = self.failed.get(&download_url)
+            && failed_at.elapsed() < FAIL_TTL
+        {
+            return None;
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
             return None;
         }
 
         self.in_flight.insert(host_key.clone());
         let tx = self.tx.clone();
-        let disk_path_bg = disk_path;
+        let disk_path = self.cache_dir.join(Self::key_hash(&host_key));
         let host_bg = host_key.clone();
+        let dl_bg = download_url.clone();
         std::thread::spawn(move || {
+            // Tenta ler do disco fora da thread GTK.
+            if let Ok(bytes) = fs::read(&disk_path)
+                && bytes.len() >= 16
+            {
+                let _ = tx.send((host_bg, dl_bg, Some(bytes)));
+                return;
+            }
+
             let cfg = ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(4)))
                 .build();
@@ -101,22 +125,23 @@ impl FaviconCache {
                 if buf.len() < 16 {
                     return None;
                 }
+                // Evita salvar HTML de soft-404 como favicon.
+                let head = &buf[..buf.len().min(32)];
+                let head_str = String::from_utf8_lossy(head).to_ascii_lowercase();
+                if head_str.contains("<!doctype") || head_str.contains("<html") {
+                    return None;
+                }
                 Some(buf)
             };
 
-            let fallback_url = format!("https://{host_bg}/favicon.ico");
-            let data = try_fetch(&download_url).or_else(|| {
-                if download_url != fallback_url {
-                    try_fetch(&fallback_url)
-                } else {
-                    None
-                }
-            });
-
+            let data = try_fetch(&dl_bg);
             if let Some(ref bytes) = data {
-                let _ = fs::write(&disk_path_bg, bytes);
+                let tmp = disk_path.with_extension("tmp");
+                if fs::write(&tmp, bytes).is_ok() {
+                    let _ = fs::rename(&tmp, &disk_path);
+                }
             }
-            let _ = tx.send((host_bg, data));
+            let _ = tx.send((host_bg, dl_bg, data));
         });
 
         None
@@ -125,15 +150,16 @@ impl FaviconCache {
     /// Processa favicons baixados em background; retorna `true` se algum ícone novo chegou.
     pub fn poll_ready(&mut self) -> bool {
         let mut updated = false;
-        while let Ok((host_key, data_opt)) = self.rx.try_recv() {
+        while let Ok((host_key, download_url, data_opt)) = self.rx.try_recv() {
             self.in_flight.remove(&host_key);
             match data_opt.and_then(|b| Self::decode_texture(&b)) {
                 Some(tex) => {
+                    self.failed.remove(&download_url);
                     self.textures.insert(host_key, tex);
                     updated = true;
                 }
                 None => {
-                    self.failed.insert(host_key);
+                    self.failed.insert(download_url, Instant::now());
                 }
             }
         }

@@ -26,10 +26,11 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> String {
     // URLs internas / esquemas já explícitos.
     if let Some(scheme_sep) = trimmed.find("://") {
         let scheme = &trimmed[..scheme_sep];
-        if !scheme.is_empty()
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        let lower_scheme = scheme.to_ascii_lowercase();
+        if matches!(
+            lower_scheme.as_str(),
+            "http" | "https" | "ftp" | "file" | "about" | "klyro"
+        ) && !scheme.is_empty()
             && Url::parse(trimmed).is_ok()
         {
             return trimmed.to_string();
@@ -37,31 +38,71 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("about:") || lower.starts_with("file:") || lower.starts_with("data:") {
+    if lower.starts_with("about:") || lower.starts_with("file:") || lower.starts_with("klyro:") {
         return trimmed.to_string();
     }
 
     let has_whitespace = trimmed.chars().any(char::is_whitespace);
     if !has_whitespace {
-        // Endereço local (localhost, IPv4, [IPv6], host:porta)
-        if lower == "localhost"
-            || lower.starts_with("localhost:")
-            || lower.starts_with("localhost/")
-            || lower.starts_with("127.")
-            || lower.starts_with("[::1]")
-        {
-            return format!("http://{trimmed}");
-        }
+        // Separa host/porta de path, query e fragment para evitar falsos positivos (ex.: `foo?a.b`).
+        let authority = trimmed
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(trimmed);
+        let auth_lower = authority.to_ascii_lowercase();
 
-        // Domínio aparente (ex: youtube.com, github.com/rust-lang)
-        if let Some((host_part, _)) = trimmed.split_once('/').or(Some((trimmed, "")))
-            && host_part.contains('.')
-            && !host_part.starts_with('.')
-            && !host_part.ends_with('.')
+        // Ignora e-mails (ex.: `user@example.com`) e números decimais (ex.: `3.14`), mas aceita IPs válidos.
+        let looks_like_email = authority.contains('@');
+        let (host_only, has_port) = if let Some(rest) = authority.strip_prefix('[') {
+            if let Some((ip6, tail)) = rest.split_once(']') {
+                (ip6, tail.starts_with(':'))
+            } else {
+                (authority, false)
+            }
+        } else if let Some((h, p)) = authority.rsplit_once(':')
+            && !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
         {
-            let candidate = format!("https://{trimmed}");
-            if Url::parse(&candidate).is_ok() {
-                return candidate;
+            (h, true)
+        } else {
+            (authority, false)
+        };
+
+        let ip_opt = host_only.parse::<std::net::IpAddr>().ok();
+        let looks_like_number = ip_opt.is_none()
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.');
+
+        if !looks_like_email && !looks_like_number && !authority.is_empty() {
+            let is_private_or_loopback_ip = matches!(
+                ip_opt,
+                Some(std::net::IpAddr::V4(v4)) if v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            ) || matches!(
+                ip_opt,
+                Some(std::net::IpAddr::V6(v6)) if v6.is_loopback()
+            );
+
+            if auth_lower == "localhost"
+                || auth_lower.starts_with("localhost:")
+                || is_private_or_loopback_ip
+                || (has_port && !host_only.is_empty())
+            {
+                let candidate = format!("http://{trimmed}");
+                if Url::parse(&candidate).is_ok() {
+                    return candidate;
+                }
+            }
+
+            // Domínio aparente (ex.: youtube.com, github.com/rust-lang)
+            if host_only.contains('.')
+                && !host_only.starts_with('.')
+                && !host_only.ends_with('.')
+            {
+                let candidate = format!("https://{trimmed}");
+                if Url::parse(&candidate).is_ok() {
+                    return candidate;
+                }
             }
         }
     }
@@ -130,5 +171,32 @@ mod tests {
             Some("http://localhost:3000")
         );
         assert_eq!(extract_origin("about:blank"), None);
+    }
+
+    #[test]
+    fn rejects_javascript_and_false_positive_domains() {
+        assert!(
+            resolve_input("javascript://%0aalert(1)", SearchEngine::Bing)
+                .starts_with("https://www.bing.com/search?q=")
+        );
+        assert!(
+            resolve_input("3.14", SearchEngine::Bing).starts_with("https://www.bing.com/search?q=")
+        );
+        assert!(
+            resolve_input("user@example.com", SearchEngine::Bing)
+                .starts_with("https://www.bing.com/search?q=")
+        );
+        assert_eq!(
+            resolve_input("127.example.com", SearchEngine::Bing),
+            "https://127.example.com"
+        );
+        assert_eq!(
+            resolve_input("192.168.1.1", SearchEngine::Bing),
+            "http://192.168.1.1"
+        );
+        assert_eq!(
+            resolve_input("myserver:8080", SearchEngine::Bing),
+            "http://myserver:8080"
+        );
     }
 }

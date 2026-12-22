@@ -90,6 +90,8 @@ impl AppState {
             if let Err(err) = self.storage.save_session(&exported) {
                 tracing::warn!("Falha ao salvar sessão: {err}");
             }
+        } else {
+            let _ = self.storage.save_session(&[]);
         }
     }
 

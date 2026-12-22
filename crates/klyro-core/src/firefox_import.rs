@@ -79,7 +79,15 @@ pub fn import_passwords_from_csv(vault: &mut PasswordVault, csv_path: &Path) -> 
         .headers()
         .context("CSV sem cabeçalho válido")?
         .iter()
-        .map(|h| h.trim().to_ascii_lowercase())
+        .enumerate()
+        .map(|(i, h)| {
+            let clean = if i == 0 {
+                h.trim_start_matches('\u{feff}')
+            } else {
+                h
+            };
+            clean.trim().to_ascii_lowercase()
+        })
         .collect::<Vec<_>>();
 
     let idx_url = headers
@@ -88,8 +96,7 @@ pub fn import_passwords_from_csv(vault: &mut PasswordVault, csv_path: &Path) -> 
         .ok_or_else(|| anyhow!("Coluna 'url' não encontrada no CSV"))?;
     let idx_user = headers
         .iter()
-        .position(|h| h == "username" || h == "user")
-        .unwrap_or(1);
+        .position(|h| h == "username" || h == "user");
     let idx_pass = headers
         .iter()
         .position(|h| h == "password")
@@ -99,7 +106,11 @@ pub fn import_passwords_from_csv(vault: &mut PasswordVault, csv_path: &Path) -> 
     for row in reader.records() {
         let rec = row?;
         let url = rec.get(idx_url).unwrap_or("").trim().to_string();
-        let user = rec.get(idx_user).unwrap_or("").trim().to_string();
+        let user = idx_user
+            .and_then(|i| rec.get(i))
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let pass = rec.get(idx_pass).unwrap_or("").to_string();
         // Ignora entradas internas do próprio Firefox Sync.
         if url.is_empty() || url.starts_with("chrome://") || url.starts_with("about:") {
@@ -254,33 +265,39 @@ pub fn read_passwords_from_profile(
         ));
     }
 
-    // Copia para diretório temporário seguro (evita lock do Firefox aberto).
-    let tmp_dir = std::env::temp_dir().join(format!("klyro_ff_nss_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir)?;
+    // Copia para diretório temporário seguro criado com permissão 0700 (evita lock do Firefox aberto).
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("klyro_ff_nss_")
+        .tempdir()
+        .context("Falha ao criar diretório temporário seguro para NSS")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))?;
     }
 
-    let result = (|| -> Result<Vec<(String, String, String)>> {
-        fs::copy(&key4_src, tmp_dir.join("key4.db"))?;
-        for extra in ["cert9.db", "pkcs11.txt"] {
-            let p = profile_dir.join(extra);
-            if p.is_file() {
-                let _ = fs::copy(&p, tmp_dir.join(extra));
-            }
+    let copy_writable = |src: &Path, dst: &Path| -> Result<()> {
+        fs::copy(src, dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
         }
-        let logins_raw = fs::read_to_string(&logins_src)?;
-        let parsed: FirefoxLoginsFile =
-            serde_json::from_str(&logins_raw).context("logins.json inválido")?;
+        Ok(())
+    };
 
-        decrypt_with_nss(&tmp_dir, &parsed.logins, primary_password)
-    })();
+    copy_writable(&key4_src, &tmp_dir.path().join("key4.db"))?;
+    for extra in ["key4.db-wal", "key4.db-shm", "cert9.db", "pkcs11.txt"] {
+        let p = profile_dir.join(extra);
+        if p.is_file() {
+            let _ = copy_writable(&p, &tmp_dir.path().join(extra));
+        }
+    }
+    let logins_raw = Zeroizing::new(fs::read_to_string(&logins_src)?);
+    let parsed: FirefoxLoginsFile =
+        serde_json::from_str(&logins_raw).context("logins.json inválido")?;
 
-    let _ = fs::remove_dir_all(&tmp_dir);
-    result
+    decrypt_with_nss(tmp_dir.path(), &parsed.logins, primary_password)
 }
 
 fn decrypt_with_nss(
@@ -288,6 +305,11 @@ fn decrypt_with_nss(
     logins: &[FirefoxLoginEntry],
     primary_password: Option<&str>,
 ) -> Result<Vec<(String, String, String)>> {
+    let pw_cstr = Zeroizing::new(
+        CString::new(primary_password.unwrap_or(""))
+            .context("Senha principal contém byte nulo inválido")?
+            .into_bytes_with_nul(),
+    );
     unsafe {
         let lib = Library::new("libnss3.so")
             .context("libnss3.so não encontrada no sistema (instale o pacote nss)")?;
@@ -306,6 +328,7 @@ fn decrypt_with_nss(
         let check_pw: Symbol<Pk11CheckUserPasswordFn> = lib.get(b"PK11_CheckUserPassword\0")?;
         let free_slot: Symbol<Pk11FreeSlotFn> = lib.get(b"PK11_FreeSlot\0")?;
         let sdr_decrypt: Symbol<Pk11SdrDecryptFn> = lib.get(b"PK11SDR_Decrypt\0")?;
+        let zfree_item: Option<Symbol<SecItemFreeItemFn>> = lib.get(b"SECITEM_ZfreeItem\0").ok();
         let free_item: Symbol<SecItemFreeItemFn> = lib.get(b"SECITEM_FreeItem\0")?;
 
         let sql_dir = CString::new(format!("sql:{}", nss_dir.display()))?;
@@ -319,20 +342,40 @@ fn decrypt_with_nss(
             return Err(anyhow!("Não foi possível abrir o slot de chaves do NSS"));
         }
 
-        let pw_cstr = CString::new(primary_password.unwrap_or(""))?;
-        let pw_status = check_pw(slot, pw_cstr.as_ptr());
+        struct NssGuard<'a> {
+            slot: *mut c_void,
+            free_slot: &'a Symbol<'a, Pk11FreeSlotFn>,
+            nss_shutdown: &'a Symbol<'a, NssShutdownFn>,
+        }
+        impl Drop for NssGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.slot.is_null() {
+                        (self.free_slot)(self.slot);
+                    }
+                    (self.nss_shutdown)();
+                }
+            }
+        }
+        let _guard = NssGuard {
+            slot,
+            free_slot: &free_slot,
+            nss_shutdown: &nss_shutdown,
+        };
+
+        let pw_status = check_pw(slot, pw_cstr.as_ptr() as *const c_char);
         if pw_status != 0 {
-            free_slot(slot);
-            nss_shutdown();
             return Err(anyhow!(
                 "Senha principal do Firefox incorreta ou necessária para este perfil"
             ));
         }
 
         let decrypt_b64 = |b64: &str| -> Result<String> {
-            let mut decoded = base64::engine::general_purpose::STANDARD
-                .decode(b64.trim())
-                .context("Base64 inválido em logins.json")?;
+            let mut decoded = Zeroizing::new(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .context("Base64 inválido em logins.json")?,
+            );
             let mut input = SecItem {
                 item_type: 0,
                 data: decoded.as_mut_ptr(),
@@ -352,9 +395,12 @@ fn decrypt_with_nss(
                 std::slice::from_raw_parts(output.data, output.len as usize)
             };
             let text = String::from_utf8_lossy(slice).into_owned();
-            // Evita alerta de ponteiro não usado para free_item mantendo liberação segura do NSS.
             let _ = CStr::from_bytes_with_nul;
-            free_item(&mut output, 0);
+            if let Some(ref zf) = zfree_item {
+                zf(&mut output, 0);
+            } else {
+                free_item(&mut output, 0);
+            }
             Ok(text)
         };
 
@@ -369,33 +415,40 @@ fn decrypt_with_nss(
             let user = if login.encrypted_username.is_empty() {
                 String::new()
             } else {
-                decrypt_b64(&login.encrypted_username).unwrap_or_default()
+                match decrypt_b64(&login.encrypted_username) {
+                    Ok(u) => u,
+                    Err(_) => continue,
+                }
             };
             if let Ok(pass) = decrypt_b64(&login.encrypted_password) {
                 results.push((login.hostname.clone(), user, pass));
             }
         }
 
-        free_slot(slot);
-        nss_shutdown();
         Ok(results)
     }
 }
 
-fn copy_places_snapshot(profile_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+fn copy_places_snapshot(profile_dir: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     let src = profile_dir.join("places.sqlite");
     if !src.is_file() {
         return Err(anyhow!("places.sqlite não encontrado neste perfil"));
     }
-    let tmp_dir = std::env::temp_dir().join(format!("klyro_ff_places_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir)?;
-    let dst = tmp_dir.join("places.sqlite");
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("klyro_ff_places_")
+        .tempdir()
+        .context("Falha ao criar diretório temporário seguro para places.sqlite")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let dst = tmp_dir.path().join("places.sqlite");
     fs::copy(&src, &dst)?;
     for suffix in ["-wal", "-shm"] {
         let extra = profile_dir.join(format!("places.sqlite{suffix}"));
         if extra.is_file() {
-            let _ = fs::copy(&extra, tmp_dir.join(format!("places.sqlite{suffix}")));
+            let _ = fs::copy(&extra, tmp_dir.path().join(format!("places.sqlite{suffix}")));
         }
     }
     Ok((tmp_dir, dst))
@@ -403,41 +456,37 @@ fn copy_places_snapshot(profile_dir: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// Importa favoritos do Firefox (`places.sqlite`).
 pub fn import_bookmarks_from_profile(storage: &Storage, profile_dir: &Path) -> Result<usize> {
-    let (tmp_dir, db_path) = copy_places_snapshot(profile_dir)?;
-    let res = (|| -> Result<usize> {
-        let conn = Connection::open(&db_path)?;
-        let mut stmt = conn.prepare(
-            "SELECT p.url, COALESCE(NULLIF(b.title, ''), p.title, p.url) AS title,
-                    COALESCE(parent.title, 'Firefox') AS folder
-             FROM moz_bookmarks b
-             JOIN moz_places p ON b.fk = p.id
-             LEFT JOIN moz_bookmarks parent ON b.parent = parent.id
-             WHERE b.type = 1
-               AND (p.url LIKE 'http://%' OR p.url LIKE 'https://%')",
-        )?;
-        let mut added = 0usize;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (url, title, folder) = row?;
-            let folder_name = if folder.trim().is_empty() {
-                "Firefox"
-            } else {
-                folder.trim()
-            };
-            if storage.insert_bookmark_if_missing(&url, &title, folder_name)? {
-                added += 1;
-            }
+    let (_tmp_dir, db_path) = copy_places_snapshot(profile_dir)?;
+    let conn = Connection::open(&db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT p.url, COALESCE(NULLIF(b.title, ''), p.title, p.url) AS title,
+                COALESCE(parent.title, 'Firefox') AS folder
+         FROM moz_bookmarks b
+         JOIN moz_places p ON b.fk = p.id
+         LEFT JOIN moz_bookmarks parent ON b.parent = parent.id
+         WHERE b.type = 1
+           AND (p.url LIKE 'http://%' OR p.url LIKE 'https://%')",
+    )?;
+    let mut added = 0usize;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (url, title, folder) = row?;
+        let folder_name = if folder.trim().is_empty() {
+            "Firefox"
+        } else {
+            folder.trim()
+        };
+        if storage.insert_bookmark_if_missing(&url, &title, folder_name)? {
+            added += 1;
         }
-        Ok(added)
-    })();
-    let _ = fs::remove_dir_all(&tmp_dir);
-    res
+    }
+    Ok(added)
 }
 
 /// Importa histórico recente do Firefox (`places.sqlite`).
@@ -446,38 +495,35 @@ pub fn import_history_from_profile(
     profile_dir: &Path,
     max_items: usize,
 ) -> Result<usize> {
-    let (tmp_dir, db_path) = copy_places_snapshot(profile_dir)?;
-    let res = (|| -> Result<usize> {
-        let conn = Connection::open(&db_path)?;
-        let mut stmt = conn.prepare(
-            "SELECT url, COALESCE(title, ''), COALESCE(visit_count, 1),
-                    COALESCE(last_visit_date, 0) / 1000000
-             FROM moz_places
-             WHERE hidden = 0
-               AND (url LIKE 'http://%' OR url LIKE 'https://%')
-               AND last_visit_date IS NOT NULL
-             ORDER BY last_visit_date DESC
-             LIMIT ?1",
-        )?;
-        let mut added = 0usize;
-        let rows = stmt.query_map([max_items as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (url, title, count, ts) = row?;
-            if storage.import_history_item(&url, &title, count, ts)? {
-                added += 1;
-            }
+    let (_tmp_dir, db_path) = copy_places_snapshot(profile_dir)?;
+    let conn = Connection::open(&db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT url, COALESCE(title, ''), COALESCE(visit_count, 1),
+                COALESCE(last_visit_date, 0) / 1000000
+         FROM moz_places
+         WHERE hidden = 0
+           AND (url LIKE 'http://%' OR url LIKE 'https://%')
+           AND last_visit_date IS NOT NULL
+         ORDER BY last_visit_date DESC
+         LIMIT ?1",
+    )?;
+    let mut added = 0usize;
+    let limit = i64::try_from(max_items).unwrap_or(i64::MAX);
+    let rows = stmt.query_map([limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (url, title, count, ts) = row?;
+        if storage.import_history_item(&url, &title, count, ts)? {
+            added += 1;
         }
-        Ok(added)
-    })();
-    let _ = fs::remove_dir_all(&tmp_dir);
-    res
+    }
+    Ok(added)
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ pub enum BrowserEvent {
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
     PermissionRequested { request_id: u64, origin: String, permissions: Vec<String> },
+    BrowserClosed { tab_id: TabId },
     BrowserFocused,
 }
 
@@ -86,7 +87,70 @@ mod backend {
         if (mask & sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32) != 0 {
             out.push("camera".to_string());
         }
+        if (mask & sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE as u32) != 0
+            || (mask & sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DESKTOP_AUDIO_CAPTURE as u32) != 0
+        {
+            out.push("screen".to_string());
+        }
         out
+    }
+
+    fn is_safe_popup_url(url: &str) -> bool {
+        let lower = url.trim().to_ascii_lowercase();
+        !lower.is_empty() && !lower.starts_with("javascript:") && !lower.starts_with("vbscript:")
+    }
+
+    fn is_youtube_host(host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        h == "youtube.com"
+            || h.ends_with(".youtube.com")
+            || h == "youtu.be"
+            || h.ends_with(".youtu.be")
+    }
+
+    fn sanitize_download_path(download_dir: &std::path::Path, suggested: &str) -> (String, PathBuf) {
+        let raw_name = std::path::Path::new(suggested)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("download");
+        let clean: String = raw_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | '\0') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let clean = if clean.is_empty() || clean == "." || clean == ".." {
+            "download".to_string()
+        } else {
+            clean
+        };
+        let mut candidate = download_dir.join(&clean);
+        if !candidate.exists() {
+            return (clean, candidate);
+        }
+        let p = std::path::Path::new(&clean);
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download");
+        let ext = p.extension().and_then(|s| s.to_str());
+        for i in 1..1000u32 {
+            let numbered = match ext {
+                Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+                _ => format!("{stem} ({i})"),
+            };
+            candidate = download_dir.join(&numbered);
+            if !candidate.exists() {
+                return (numbered, candidate);
+            }
+        }
+        (clean, download_dir.join("download"))
     }
 
     fn prompt_perm_names(mask: u32) -> Vec<String> {
@@ -248,12 +312,17 @@ mod backend {
     #[derive(Clone)]
     struct TabShared {
         tab_id: TabId,
+        incognito: bool,
+        audio_token: String,
         blocked: Arc<AtomicU64>,
         adblock: AdblockEngine,
         tx: Sender<BrowserEvent>,
         browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
+        creating_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
+        pending_close_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
         host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         pending_destroy_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        last_visible: Arc<Mutex<HashMap<TabId, bool>>>,
         active_tab: Arc<Mutex<Option<TabId>>>,
         viewport: Arc<Mutex<ViewportRect>>,
         audible_sources: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -275,6 +344,23 @@ mod backend {
             fn on_after_created(&self, browser: Option<&mut Browser>) {
                 let Some(browser) = browser else { return };
                 let cloned = browser.clone();
+                if let Ok(mut creating) = self.shared.creating_tabs.lock() {
+                    creating.remove(&self.shared.tab_id);
+                }
+                let should_close = self
+                    .shared
+                    .pending_close_tabs
+                    .lock()
+                    .ok()
+                    .map(|mut s| s.remove(&self.shared.tab_id))
+                    .unwrap_or(false);
+                if should_close {
+                    if let Some(host) = cloned.host() {
+                        host.was_hidden(1);
+                        host.close_browser(1);
+                    }
+                    return;
+                }
                 if let Ok(mut map) = self.shared.browsers.lock() {
                     map.insert(self.shared.tab_id, cloned.clone());
                 }
@@ -312,6 +398,9 @@ mod backend {
                         x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
                     }
                     x11::set_window_visible(display, xid, is_active);
+                    if let Ok(mut vis) = self.shared.last_visible.lock() {
+                        vis.insert(self.shared.tab_id, is_active);
+                    }
                     host.was_hidden(i32::from(!is_active));
                     if self.shared.gtk_holds_focus.load(Ordering::Relaxed) {
                         host.set_focus(0);
@@ -319,9 +408,21 @@ mod backend {
                 }
             }
 
-            fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            fn on_before_close(&self, browser: Option<&mut Browser>) {
+                let mut removed_ours = true;
                 if let Ok(mut map) = self.shared.browsers.lock() {
-                    map.remove(&self.shared.tab_id);
+                    if let (Some(existing), Some(closing)) = (map.get(&self.shared.tab_id), browser) {
+                        if existing.is_same(Some(closing)) == 0 {
+                            removed_ours = false;
+                        } else {
+                            map.remove(&self.shared.tab_id);
+                        }
+                    } else {
+                        map.remove(&self.shared.tab_id);
+                    }
+                }
+                if let Ok(mut vis) = self.shared.last_visible.lock() {
+                    vis.remove(&self.shared.tab_id);
                 }
                 // Destrói o container X11 de 24 bits SOMENTE após o Chromium encerrar a superfície EGL/GPU,
                 // evitando `eglSwapBuffers: Failed to retrieve the size of the parent window` e crash da GPU.
@@ -333,6 +434,19 @@ mod backend {
                     .and_then(|mut m| m.remove(&self.shared.tab_id))
                 {
                     x11::destroy_window(get_xdisplay().cast(), host_win);
+                } else if removed_ours
+                    && let Some(host_win) = self
+                        .shared
+                        .host_windows
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| m.remove(&self.shared.tab_id))
+                {
+                    // Página fechou a si mesma via `window.close()`
+                    x11::destroy_window(get_xdisplay().cast(), host_win);
+                    let _ = self.shared.tx.send(BrowserEvent::BrowserClosed {
+                        tab_id: self.shared.tab_id,
+                    });
                 }
             }
 
@@ -343,7 +457,7 @@ mod backend {
                 _popup_id: ::std::os::raw::c_int,
                 target_url: Option<&CefString>,
                 _target_frame_name: Option<&CefString>,
-                _target_disposition: WindowOpenDisposition,
+                target_disposition: WindowOpenDisposition,
                 _user_gesture: ::std::os::raw::c_int,
                 _popup_features: Option<&PopupFeatures>,
                 _window_info: Option<&mut WindowInfo>,
@@ -354,11 +468,13 @@ mod backend {
             ) -> ::std::os::raw::c_int {
                 if let Some(url) = target_url {
                     let url_str = url.to_string();
-                    if !url_str.is_empty() {
+                    if is_safe_popup_url(&url_str) {
+                        let activate =
+                            target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
                         let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                             url: url_str,
-                            incognito: false,
-                            activate: true,
+                            incognito: self.shared.incognito,
+                            activate,
                         });
                         return 1; // Abre como nova aba vertical em vez de janela popup solta
                     }
@@ -438,14 +554,17 @@ mod backend {
             ) -> ::std::os::raw::c_int {
                 let Some(msg) = message else { return 0 };
                 let s = msg.to_string();
-                if let Some(rest) = s.strip_prefix("__klyro_audio:") {
+                let prefix = format!("__klyro_audio_{}:", self.shared.audio_token);
+                if let Some(rest) = s.strip_prefix(&prefix) {
                     let mut parts = rest.splitn(2, '|');
                     let state = parts.next().unwrap_or("");
                     let frame_key = parts.next().unwrap_or("main").to_string();
                     if let Ok(mut set) = self.shared.audible_sources.lock() {
                         let was_audible = !set.is_empty();
                         if state == "1" {
-                            set.insert(frame_key);
+                            if set.len() < 64 {
+                                set.insert(frame_key);
+                            }
                         } else {
                             set.remove(&frame_key);
                         }
@@ -532,7 +651,7 @@ mod backend {
                 );
                 inject_youtube_pause_on_open(frame.as_deref_mut());
                 inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
-                inject_audio_observer(frame);
+                inject_audio_observer(frame, &self.shared.audio_token);
             }
         }
     }
@@ -548,7 +667,7 @@ mod backend {
         let Some(host) = klyro_core::extract_host(&url) else {
             return;
         };
-        if !(host.ends_with("youtube.com") || host.ends_with("youtu.be")) {
+        if !is_youtube_host(&host) {
             return;
         }
         const YT_SHORTS_CSS: &str = r#"
@@ -581,7 +700,7 @@ yt-chip-cloud-chip-renderer:has(yt-formatted-string[title="Shorts"]){
 "#;
         let script = if enabled {
             format!(
-                "(()=>{{const id='klyro-block-shorts';if(document.getElementById(id))return;const s=document.createElement('style');s.id=id;s.textContent=`{YT_SHORTS_CSS}`;(document.head||document.documentElement).appendChild(s);}})();"
+                "(()=>{{const root=document.head||document.documentElement;if(!root)return;const id='klyro-block-shorts';if(document.getElementById(id))return;const s=document.createElement('style');s.id=id;s.textContent=`{YT_SHORTS_CSS}`;root.appendChild(s);}})();"
             )
         } else {
             "(()=>{const s=document.getElementById('klyro-block-shorts');if(s)s.remove();})();"
@@ -606,7 +725,7 @@ yt-chip-cloud-chip-renderer:has(yt-formatted-string[title="Shorts"]){
         let Some(host) = klyro_core::extract_host(&url) else {
             return;
         };
-        if !(host.ends_with("youtube.com") || host.ends_with("youtu.be")) {
+        if !is_youtube_host(&host) {
             return;
         }
         const YT_PAUSE_JS: &str = r#"(()=>{
@@ -642,7 +761,8 @@ const onPointer=(e)=>{
 };
 const onKey=(e)=>{
   if(!e.isTrusted)return;
-  if(e.code!=='Space'&&e.code!=='KeyK')return;
+  const shortsNav=(location.pathname||'').startsWith('/shorts')&&(e.code==='ArrowDown'||e.code==='ArrowUp');
+  if(e.code!=='Space'&&e.code!=='KeyK'&&!shortsNav)return;
   const t=e.target;
   if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))return;
   unlocked=true;
@@ -678,16 +798,16 @@ setTimeout(()=>clearInterval(t),15000);
         let Some(host) = klyro_core::extract_host(&url) else {
             return;
         };
-        if !(host.ends_with("youtube.com") || host.ends_with("youtu.be"))
-            || adblock.is_host_allowed(&host)
-        {
+        if !is_youtube_host(&host) || adblock.is_host_allowed(&host) {
             return;
         }
         const YT_SKIP_JS: &str = r#"(()=>{
 if(window.__klyroYtSkip)return;
 window.__klyroYtSkip=true;
 let mutedByKlyro=false;
+let scheduled=false;
 const tick=()=>{
+  scheduled=false;
   const player=document.querySelector('#movie_player');
   const adActive=player&&(player.classList.contains('ad-showing')||player.classList.contains('ad-interrupting'));
   const v=player&&player.querySelector('video');
@@ -697,15 +817,20 @@ const tick=()=>{
   }
   if(v){
     if(!v.muted){v.muted=true;mutedByKlyro=true;}
-    if(Number.isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.1){
-      v.currentTime=v.duration;
-    }
+    try{
+      if(v.readyState>=1&&Number.isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.1){
+        v.currentTime=v.duration;
+      }
+    }catch(_){}
   }
   const skip=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
   if(skip)skip.click();
 };
-new MutationObserver(tick).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
-setInterval(tick,400);
+const scheduleTick=()=>{if(!scheduled){scheduled=true;requestAnimationFrame(tick);}};
+if(document.documentElement){
+  new MutationObserver(scheduleTick).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
+}
+setInterval(tick,500);
 })();"#;
         let code = CefString::from(YT_SKIP_JS);
         let script_url = CefString::from("klyro://yt-ad-skip");
@@ -721,12 +846,15 @@ setInterval(tick,400);
             return;
         }
         const QR_FIX_JS: &str = r#"(()=>{
+const root=document.head||document.documentElement;
+if(!root)return;
 const id='klyro-qr-dark-fix';
 if(document.getElementById(id))return;
+const isWa=/(^|\.)whatsapp\.com$/i.test(location.hostname);
 const s=document.createElement('style');
 s.id=id;
 s.textContent=`
-[data-ref],[data-ref] canvas,[data-testid="qrcode"],[data-testid="qrcode"] canvas,
+[data-testid="qrcode"],[data-testid="qrcode"] canvas,
 canvas[aria-label*="QR" i],canvas[aria-label*="qr" i],
 img[alt*="QR" i],img[alt*="qr" i],
 canvas[aria-label*="Scan" i],canvas[aria-label*="Escane" i]{
@@ -734,12 +862,8 @@ canvas[aria-label*="Scan" i],canvas[aria-label*="Escane" i]{
   forced-color-adjust:none!important;
   background-color:#ffffff!important;
 }
-[data-ref]{
-  padding:14px!important;
-  border-radius:12px!important;
-}
-`;
-(document.head||document.documentElement).appendChild(s);
+`+(isWa?`[data-ref],[data-ref] canvas{color-scheme:only light!important;forced-color-adjust:none!important;background-color:#ffffff!important;}[data-ref]{padding:14px!important;border-radius:12px!important;}`:'');
+root.appendChild(s);
 })();"#;
         let code = CefString::from(QR_FIX_JS);
         let script_url = CefString::from("klyro://qr-dark-fix");
@@ -755,6 +879,8 @@ canvas[aria-label*="Scan" i],canvas[aria-label*="Escane" i]{
             return;
         }
         const DARK_BG_FIX_JS: &str = r#"(()=>{
+const root=document.head||document.documentElement;
+if(!root)return;
 const id='klyro-dark-bg-fix';
 if(document.getElementById(id))return;
 const isSig=/(^|\.)(sigaa|sipac|sigrh|sigadmin|sigpp)\./i.test(location.hostname);
@@ -770,39 +896,43 @@ html,body{
   background-image:none!important;
 }
 `;
-(document.head||document.documentElement).appendChild(s);
+root.appendChild(s);
 })();"#;
         let code = CefString::from(DARK_BG_FIX_JS);
         let script_url = CefString::from("klyro://dark-bg-fix");
         frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
-    fn inject_audio_observer(frame: Option<&mut Frame>) {
+    fn inject_audio_observer(frame: Option<&mut Frame>, token: &str) {
         let Some(frame) = frame else { return };
         let url = CefString::from(&frame.url()).to_string();
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return;
         }
-        const AUDIO_JS: &str = r#"(()=>{
-if(window.__klyroAudioWatch){if(window.__klyroAudioCheck)window.__klyroAudioCheck();return;}
+        let script = format!(
+            r#"(()=>{{
+if(window.__klyroAudioWatch){{if(window.__klyroAudioCheck)window.__klyroAudioCheck();return;}}
 window.__klyroAudioWatch=true;
 const id=(window.__klyroFrameId=Math.random().toString(36).slice(2));
+const prefix='__klyro_audio_{token}:';
 let last=null;
-const check=()=>{
+const check=()=>{{
   const els=document.querySelectorAll('video,audio');
   let audible=false;
-  for(const el of els){
-    if(!el.paused&&!el.ended&&!el.muted&&el.volume>0&&el.readyState>=2){audible=true;break;}
-  }
-  if(audible!==last){last=audible;console.debug('__klyro_audio:'+(audible?'1':'0')+'|'+id);}
-};
+  for(const el of els){{
+    if(!el.paused&&!el.ended&&!el.muted&&el.volume>0&&el.readyState>=2){{audible=true;break;}}
+  }}
+  if(audible!==last){{last=audible;console.debug(prefix+(audible?'1':'0')+'|'+id);}}
+}};
 window.__klyroAudioCheck=check;
-for(const ev of ['play','playing','pause','ended','volumechange','emptied','loadeddata']){
+for(const ev of ['play','playing','pause','ended','volumechange','emptied','loadeddata']){{
   document.addEventListener(ev,check,true);
-}
+}}
+window.addEventListener('pagehide',()=>{{if(last){{last=false;console.debug(prefix+'0|'+id);}}}});
 setTimeout(check,500);
-})();"#;
-        let code = CefString::from(AUDIO_JS);
+}})();"#
+        );
+        let code = CefString::from(script.as_str());
         let script_url = CefString::from("klyro://audio-observer");
         frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
@@ -826,7 +956,7 @@ setTimeout(check,500);
             fn on_before_resource_load(
                 &self,
                 browser: Option<&mut Browser>,
-                _frame: Option<&mut Frame>,
+                frame: Option<&mut Frame>,
                 request: Option<&mut Request>,
                 _callback: Option<&mut Callback>,
             ) -> ReturnValue {
@@ -834,14 +964,29 @@ setTimeout(check,500);
                     return ReturnValue::CONTINUE;
                 };
                 let req_url = CefString::from(&req.url()).to_string();
-                let mut source_url = browser
-                    .and_then(|b| b.main_frame())
-                    .map(|f| CefString::from(&f.url()).to_string())
-                    .unwrap_or_default();
+                let rtype = resource_type_str(req.resource_type());
+                let mut source_url = if rtype == "document" {
+                    req_url.clone()
+                } else {
+                    frame
+                        .and_then(|f| {
+                            let u = CefString::from(&f.url()).to_string();
+                            if u.is_empty() || u == "about:blank" {
+                                None
+                            } else {
+                                Some(u)
+                            }
+                        })
+                        .or_else(|| {
+                            browser
+                                .and_then(|b| b.main_frame())
+                                .map(|f| CefString::from(&f.url()).to_string())
+                        })
+                        .unwrap_or_default()
+                };
                 if source_url.is_empty() {
                     source_url = CefString::from(&req.referrer_url()).to_string();
                 }
-                let rtype = resource_type_str(req.resource_type());
 
                 if self.shared.adblock.should_block(&req_url, &source_url, rtype) {
                     let count = self.shared.blocked.fetch_add(1, Ordering::Relaxed) + 1;
@@ -877,12 +1022,12 @@ setTimeout(check,500);
                 {
                     if let Some(url) = target_url {
                         let url_str = url.to_string();
-                        if !url_str.is_empty() {
+                        if is_safe_popup_url(&url_str) {
                             let activate =
                                 target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
                             let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                                 url: url_str,
-                                incognito: false,
+                                incognito: self.shared.incognito,
                                 activate,
                             });
                             return 1;
@@ -930,11 +1075,12 @@ setTimeout(check,500);
                 callback: Option<&mut BeforeDownloadCallback>,
             ) -> ::std::os::raw::c_int {
                 let Some(item) = download_item else { return 0 };
-                let name = suggested_name
+                let raw_name = suggested_name
                     .map(|s| s.to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "download".to_string());
-                let full_path = self.shared.download_dir.join(&name);
+                let (name, full_path) =
+                    sanitize_download_path(&self.shared.download_dir, &raw_name);
                 let file_path = full_path.display().to_string();
                 let url = CefString::from(&item.url()).to_string();
                 let mime_type = CefString::from(&item.mime_type()).to_string();
@@ -1057,10 +1203,10 @@ setTimeout(check,500);
                 match command_id {
                     CMD_OPEN_LINK_NEW_TAB => {
                         let url = extract_link_url(params);
-                        if !url.is_empty() {
+                        if is_safe_popup_url(&url) {
                             let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                                 url,
-                                incognito: false,
+                                incognito: self.shared.incognito,
                                 activate: false,
                             });
                             return 1;
@@ -1068,10 +1214,10 @@ setTimeout(check,500);
                     }
                     CMD_OPEN_LINK_NEW_TAB_ACTIVE => {
                         let url = extract_link_url(params);
-                        if !url.is_empty() {
+                        if is_safe_popup_url(&url) {
                             let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                                 url,
-                                incognito: false,
+                                incognito: self.shared.incognito,
                                 activate: true,
                             });
                             return 1;
@@ -1079,7 +1225,7 @@ setTimeout(check,500);
                     }
                     CMD_OPEN_LINK_INCOGNITO => {
                         let url = extract_link_url(params);
-                        if !url.is_empty() {
+                        if is_safe_popup_url(&url) {
                             let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                                 url,
                                 incognito: true,
@@ -1097,10 +1243,10 @@ setTimeout(check,500);
                     }
                     CMD_OPEN_IMAGE_NEW_TAB => {
                         let url = CefString::from(&params.source_url()).to_string();
-                        if !url.is_empty() {
+                        if is_safe_popup_url(&url) {
                             let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                                 url,
-                                incognito: false,
+                                incognito: self.shared.incognito,
                                 activate: true,
                             });
                             return 1;
@@ -1235,6 +1381,16 @@ setTimeout(check,500);
                     return 1;
                 }
                 if source == FocusSource::SYSTEM {
+                    let is_active = self
+                        .shared
+                        .active_tab
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        == Some(self.shared.tab_id);
+                    if !is_active {
+                        return 1;
+                    }
                     self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
                     if let Some(host) = browser.and_then(|b| b.host()) {
                         let xid = host.window_handle();
@@ -1248,6 +1404,16 @@ setTimeout(check,500);
             }
 
             fn on_got_focus(&self, _browser: Option<&mut Browser>) {
+                let is_active = self
+                    .shared
+                    .active_tab
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    == Some(self.shared.tab_id);
+                if !is_active {
+                    return;
+                }
                 self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
                 let _ = self.shared.tx.send(BrowserEvent::BrowserFocused);
             }
@@ -1403,8 +1569,11 @@ setTimeout(check,500);
 
     pub struct RealCefState {
         pub browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
+        pub creating_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
+        pub pending_close_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
         pub host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         pub pending_destroy_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        pub last_visible: Arc<Mutex<HashMap<TabId, bool>>>,
         pub active_tab: Arc<Mutex<Option<TabId>>>,
         pub viewport: Arc<Mutex<ViewportRect>>,
         pub force_dark_web: bool,
@@ -1429,8 +1598,11 @@ setTimeout(check,500);
 
             let state = Self {
                 browsers: Arc::new(Mutex::new(HashMap::new())),
+                creating_tabs: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                pending_close_tabs: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 host_windows: Arc::new(Mutex::new(HashMap::new())),
                 pending_destroy_windows: Arc::new(Mutex::new(HashMap::new())),
+                last_visible: Arc::new(Mutex::new(HashMap::new())),
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
                 force_dark_web: config.force_dark_web,
@@ -1448,11 +1620,15 @@ setTimeout(check,500);
 
         pub fn set_block_youtube_shorts(&self, enabled: bool) {
             self.block_youtube_shorts.store(enabled, Ordering::Relaxed);
-            if let Ok(map) = self.browsers.lock() {
-                for browser in map.values() {
-                    if let Some(mut frame) = browser.main_frame() {
-                        inject_youtube_shorts_blocker(Some(&mut frame), enabled);
-                    }
+            let browsers: Vec<Browser> = self
+                .browsers
+                .lock()
+                .ok()
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            for browser in browsers {
+                if let Some(mut frame) = browser.main_frame() {
+                    inject_youtube_shorts_blocker(Some(&mut frame), enabled);
                 }
             }
         }
@@ -1481,7 +1657,30 @@ setTimeout(check,500);
             tx: Sender<BrowserEvent>,
             start_visible: bool,
         ) {
-            let rect = *self.viewport.lock().unwrap();
+            let rect = self
+                .viewport
+                .lock()
+                .map(|g| *g)
+                .unwrap_or_default();
+            let mut ctx = if incognito {
+                let Some(ic) = self.incognito_ctx.clone() else {
+                    tracing::error!(
+                        "Contexto anônimo indisponível; recusando criar aba anônima no contexto persistente."
+                    );
+                    return;
+                };
+                Some(ic)
+            } else {
+                request_context_get_global_context()
+            };
+
+            if let Ok(mut pending_close) = self.pending_close_tabs.lock() {
+                pending_close.remove(&tab_id);
+            }
+            if let Ok(mut creating) = self.creating_tabs.lock() {
+                creating.insert(tab_id);
+            }
+
             let display = get_xdisplay().cast();
             // Container filho de 24 bits dentro da janela GTK4 de 32 bits (resolve BadMatch/visual mismatch no X11).
             // Abas criadas em segundo plano nascem desmapeadas (evita piscar a janela inteira).
@@ -1495,7 +1694,9 @@ setTimeout(check,500);
                 start_visible,
             );
             if host_xid != 0 {
-                self.host_windows.lock().unwrap().insert(tab_id, host_xid);
+                if let Ok(mut hw) = self.host_windows.lock() {
+                    hw.insert(tab_id, host_xid);
+                }
             }
             let effective_parent = if host_xid != 0 { host_xid } else { parent_xid };
             let cef_rect = Rect {
@@ -1513,14 +1714,27 @@ setTimeout(check,500);
                 ..Default::default()
             };
 
+            let audio_token = format!("{:016x}", {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                tab_id.hash(&mut h);
+                std::time::SystemTime::now().hash(&mut h);
+                h.finish()
+            });
+
             let shared = TabShared {
                 tab_id,
+                incognito,
+                audio_token,
                 blocked: Arc::new(AtomicU64::new(0)),
                 adblock,
                 tx,
                 browsers: Arc::clone(&self.browsers),
+                creating_tabs: Arc::clone(&self.creating_tabs),
+                pending_close_tabs: Arc::clone(&self.pending_close_tabs),
                 host_windows: Arc::clone(&self.host_windows),
                 pending_destroy_windows: Arc::clone(&self.pending_destroy_windows),
+                last_visible: Arc::clone(&self.last_visible),
                 active_tab: Arc::clone(&self.active_tab),
                 viewport: Arc::clone(&self.viewport),
                 audible_sources: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -1545,11 +1759,6 @@ setTimeout(check,500);
                 KlyroPermission::new(shared),
             );
             let url_cef = CefString::from(url);
-            let mut ctx = if incognito {
-                self.incognito_ctx.clone()
-            } else {
-                request_context_get_global_context()
-            };
 
             tracing::info!(
                 "CEF create_browser tab={tab_id} url={url} gtk_xid=0x{parent_xid:x} host24_xid=0x{host_xid:x} rect=({}, {}, {}x{}) incog={incognito}",
@@ -1563,32 +1772,76 @@ setTimeout(check,500);
                 None,
                 ctx.as_mut(),
             );
+            if created == 0 {
+                if let Ok(mut creating) = self.creating_tabs.lock() {
+                    creating.remove(&tab_id);
+                }
+                if host_xid != 0 {
+                    if let Ok(mut hw) = self.host_windows.lock() {
+                        hw.remove(&tab_id);
+                    }
+                    x11::destroy_window(display, host_xid);
+                }
+            }
             tracing::info!("CEF browser_host_create_browser returned {created}");
         }
 
         pub fn sync_visibility(&self, active: Option<TabId>) {
-            *self.active_tab.lock().unwrap() = active;
+            if let Ok(mut act) = self.active_tab.lock() {
+                *act = active;
+            }
             let display = get_xdisplay().cast();
-            let rect = *self.viewport.lock().unwrap();
-            let hosts = self.host_windows.lock().unwrap().clone();
-            if let Ok(map) = self.browsers.lock() {
-                for (&id, browser) in map.iter() {
-                    if let Some(host) = browser.host() {
-                        let xid = host.window_handle();
-                        let show = active == Some(id);
-                        if let Some(&host_win) = hosts.get(&id) {
-                            if show {
-                                x11::move_resize_window(display, host_win, rect.x, rect.y, rect.width, rect.height);
-                            }
+            let rect = self.viewport.lock().map(|g| *g).unwrap_or_default();
+            let hosts = self
+                .host_windows
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let entries: Vec<(TabId, Browser)> = self
+                .browsers
+                .lock()
+                .map(|m| m.iter().map(|(&id, b)| (id, b.clone())).collect())
+                .unwrap_or_default();
+            let mut prev_vis = self
+                .last_visible
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            let mut new_vis = HashMap::with_capacity(entries.len());
+
+            for (id, browser) in entries {
+                if let Some(host) = browser.host() {
+                    let xid = host.window_handle();
+                    let show = active == Some(id);
+                    let was_shown = prev_vis.remove(&id);
+                    let vis_changed = was_shown != Some(show);
+                    if let Some(&host_win) = hosts.get(&id) {
+                        if show {
+                            x11::move_resize_window(
+                                display,
+                                host_win,
+                                rect.x,
+                                rect.y,
+                                rect.width,
+                                rect.height,
+                            );
+                        }
+                        if vis_changed {
                             x11::set_window_visible(display, host_win, show);
                         }
-                        if show {
-                            x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
-                        }
+                    }
+                    if show {
+                        x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
+                    }
+                    if vis_changed {
                         x11::set_window_visible(display, xid, show);
                         host.was_hidden(i32::from(!show));
                     }
+                    new_vis.insert(id, show);
                 }
+            }
+            if let Ok(mut vis) = self.last_visible.lock() {
+                *vis = new_vis;
             }
         }
     }
@@ -1689,7 +1942,13 @@ impl CefHost {
                 .browsers
                 .lock()
                 .map(|m| m.contains_key(&tab_id))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || self
+                    .real
+                    .creating_tabs
+                    .lock()
+                    .map(|m| m.contains(&tab_id))
+                    .unwrap_or(false);
             if !already_exists && let Some(xid) = parent_xid {
                 self.real.create_browser(
                     tab_id,
@@ -1713,8 +1972,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplFrame};
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
                 && let Some(frame) = browser.main_frame()
             {
                 let cef_url = cef::CefString::from(url);
@@ -1732,8 +1991,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::ImplBrowser;
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
                 && browser.can_go_back() != 0
             {
                 browser.go_back();
@@ -1746,8 +2005,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::ImplBrowser;
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
                 && browser.can_go_forward() != 0
             {
                 browser.go_forward();
@@ -1760,9 +2019,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::ImplBrowser;
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
-            {
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser {
                 browser.reload();
             }
         }
@@ -1773,8 +2031,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplBrowserHost};
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
                 && let Some(host) = browser.host()
             {
                 host.set_audio_muted(i32::from(muted));
@@ -1787,8 +2045,8 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplBrowserHost};
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
                 && let Some(host) = browser.host()
             {
                 let win_info = cef::WindowInfo::default();
@@ -1805,11 +2063,26 @@ impl CefHost {
         {
             use cef::{ImplBrowser, ImplBrowserHost};
             let removed = self.real.browsers.lock().ok().and_then(|mut m| m.remove(&tab_id));
+            let in_flight = self
+                .real
+                .creating_tabs
+                .lock()
+                .ok()
+                .map(|m| m.contains(&tab_id))
+                .unwrap_or(false);
+            if let Ok(mut vis) = self.real.last_visible.lock() {
+                vis.remove(&tab_id);
+            }
+            if in_flight
+                && let Ok(mut pending_close) = self.real.pending_close_tabs.lock()
+            {
+                pending_close.insert(tab_id);
+            }
             if let Some(host_win) = self.real.host_windows.lock().ok().and_then(|mut m| m.remove(&tab_id)) {
                 let dpy = cef::get_xdisplay().cast();
                 // Esconde imediatamente, mas só destrói em `on_before_close` (evita crash do processo GPU).
                 crate::platform::x11::set_window_visible(dpy, host_win, false);
-                if removed.is_some() {
+                if removed.is_some() || in_flight {
                     if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
                         pending.insert(tab_id, host_win);
                     }
@@ -1902,12 +2175,11 @@ impl CefHost {
     pub fn zoom_delta(&self, tab_id: TabId, delta: i32) -> Option<u32> {
         #[cfg(feature = "cef-backend")]
         {
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
-            {
-                return backend::apply_zoom_delta(browser, delta);
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser {
+                return backend::apply_zoom_delta(&browser, delta);
             }
-            return None;
+            None
         }
         #[cfg(not(feature = "cef-backend"))]
         {
@@ -1919,12 +2191,11 @@ impl CefHost {
     pub fn zoom_reset(&self, tab_id: TabId) -> Option<u32> {
         #[cfg(feature = "cef-backend")]
         {
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
-            {
-                return backend::apply_zoom_reset(browser);
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser {
+                return backend::apply_zoom_reset(&browser);
             }
-            return None;
+            None
         }
         #[cfg(not(feature = "cef-backend"))]
         {
@@ -1941,11 +2212,16 @@ impl CefHost {
             use cef::{ImplBrowser, ImplBrowserHost};
             use std::sync::atomic::Ordering;
             self.real.gtk_holds_focus.store(true, Ordering::Relaxed);
-            if let Ok(map) = self.real.browsers.lock() {
-                for browser in map.values() {
-                    if let Some(host) = browser.host() {
-                        host.set_focus(0);
-                    }
+            let browsers: Vec<cef::Browser> = self
+                .real
+                .browsers
+                .lock()
+                .ok()
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default();
+            for browser in browsers {
+                if let Some(host) = browser.host() {
+                    host.set_focus(0);
                 }
             }
             if let Some(xid) = gtk_xid {
@@ -1962,8 +2238,8 @@ impl CefHost {
             use cef::{ImplBrowser, ImplBrowserHost};
             use std::sync::atomic::Ordering;
             self.real.gtk_holds_focus.store(false, Ordering::Relaxed);
-            if let Ok(map) = self.real.browsers.lock()
-                && let Some(browser) = map.get(&tab_id)
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
                 && let Some(host) = browser.host()
             {
                 let xid = host.window_handle();
@@ -1996,7 +2272,27 @@ impl CefHost {
     pub fn shutdown(&mut self) {
         #[cfg(feature = "cef-backend")]
         {
-            use cef::{ImplBrowser, ImplBrowserHost};
+            use cef::{
+                ImplBrowser, ImplBrowserHost, ImplMediaAccessCallback,
+                ImplPermissionPromptCallback, PermissionRequestResult, sys,
+            };
+            // Cancela quaisquer prompts de permissão pendentes antes de fechar.
+            let pending_perms: Vec<_> = self
+                .real
+                .pending_permissions
+                .lock()
+                .map(|mut m| m.drain().collect())
+                .unwrap_or_default();
+            for (_, perm) in pending_perms {
+                match perm {
+                    backend::PendingPermission::Media { callback, .. } => callback.cont(0),
+                    backend::PendingPermission::Prompt { callback } => {
+                        callback.cont(PermissionRequestResult::from(
+                            sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_DENY,
+                        ));
+                    }
+                }
+            }
             let all: Vec<_> = self
                 .real
                 .browsers
@@ -2008,6 +2304,35 @@ impl CefHost {
                     host.close_browser(1);
                 }
             }
+            // Bombeia o loop CEF brevemente para processar `on_before_close`.
+            for _ in 0..20 {
+                pump_cef_work();
+                if self
+                    .real
+                    .pending_destroy_windows
+                    .lock()
+                    .map(|m| m.is_empty())
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let dpy = cef::get_xdisplay().cast();
+            if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
+                for (_, w) in pending.drain() {
+                    crate::platform::x11::destroy_window(dpy, w);
+                }
+            }
+            if let Ok(mut hw) = self.real.host_windows.lock() {
+                for (_, w) in hw.drain() {
+                    crate::platform::x11::destroy_window(dpy, w);
+                }
+            }
+            if let Ok(mut vis) = self.real.last_visible.lock() {
+                vis.clear();
+            }
+            self.real.incognito_ctx.take();
         }
         #[cfg(not(feature = "cef-backend"))]
         self.active_handles.clear();

@@ -24,7 +24,14 @@ pub fn copy_secret_with_auto_clear(
     if clear_after_secs > 0 {
         let clipboard_clone = clipboard.clone();
         gtk::glib::timeout_add_local_once(Duration::from_secs(clear_after_secs), move || {
-            clipboard_clone.set_text("");
+            let cb_set = clipboard_clone.clone();
+            clipboard_clone.read_text_async(gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(Some(current)) = res
+                    && current.as_str() == owned
+                {
+                    cb_set.set_text("");
+                }
+            });
         });
     }
 }
@@ -44,7 +51,6 @@ pub mod x11 {
     type Colormap = std::os::raw::c_ulong;
 
     const INPUT_OUTPUT: std::os::raw::c_uint = 1;
-    const ALLOC_NONE: std::os::raw::c_int = 0;
     const CW_BACK_PIXEL: std::os::raw::c_ulong = 1 << 1;
     const CW_BORDER_PIXEL: std::os::raw::c_ulong = 1 << 3;
     const CW_COLORMAP: std::os::raw::c_ulong = 1 << 13;
@@ -76,12 +82,7 @@ pub mod x11 {
         fn XDefaultScreen(display: *mut Display) -> std::os::raw::c_int;
         fn XDefaultDepth(display: *mut Display, screen: std::os::raw::c_int) -> std::os::raw::c_int;
         fn XDefaultVisual(display: *mut Display, screen: std::os::raw::c_int) -> *mut Visual;
-        fn XCreateColormap(
-            display: *mut Display,
-            window: Window,
-            visual: *mut Visual,
-            alloc: std::os::raw::c_int,
-        ) -> Colormap;
+        fn XDefaultColormap(display: *mut Display, screen: std::os::raw::c_int) -> Colormap;
         fn XCreateWindow(
             display: *mut Display,
             parent: Window,
@@ -136,8 +137,8 @@ pub mod x11 {
             let screen = XDefaultScreen(display);
             let depth = XDefaultDepth(display, screen);
             let visual = XDefaultVisual(display, screen);
-            let root = XDefaultRootWindow(display);
-            let colormap = XCreateColormap(display, root, visual, ALLOC_NONE);
+            let _root = XDefaultRootWindow(display);
+            let colormap = XDefaultColormap(display, screen);
             let mut attrs = XSetWindowAttributes {
                 background_pixel: 0x18181b,
                 border_pixel: 0,
@@ -159,6 +160,9 @@ pub mod x11 {
                 mask,
                 &mut attrs,
             );
+            if win == 0 {
+                return 0;
+            }
             if mapped {
                 XMapWindow(display, win);
                 XRaiseWindow(display, win);

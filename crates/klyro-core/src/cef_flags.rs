@@ -34,7 +34,7 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
     ];
 
     // Recursos de vídeo e aceleração GPU.
-    let mut enabled_features = vec!["BackForwardCache", "DiskCacheBackendSimple"];
+    let mut enabled_features = vec!["BackForwardCache"];
     if cfg.hardware_video_decode {
         enabled_features.push("VaapiVideoDecodeLinuxGL");
         enabled_features.push("VaapiVideoDecoder");

@@ -124,11 +124,15 @@ impl AdblockEngine {
         enabled: bool,
         allowlist: BTreeSet<String>,
     ) -> Self {
+        let normalized: BTreeSet<String> = allowlist
+            .into_iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
         let (engine, count) = Self::build_engine(lists_dir);
         Self {
             engine: Arc::new(RwLock::new(engine)),
             enabled: Arc::new(AtomicBool::new(enabled)),
-            allowlist: Arc::new(RwLock::new(allowlist)),
+            allowlist: Arc::new(RwLock::new(normalized)),
             total_blocked: Arc::new(AtomicU64::new(0)),
             rule_count: Arc::new(AtomicU64::new(count)),
         }
@@ -171,7 +175,7 @@ impl AdblockEngine {
 
     pub fn reload_from_dir(&self, lists_dir: &Path) {
         let (new_engine, count) = Self::build_engine(lists_dir);
-        *self.engine.write().unwrap() = new_engine;
+        *self.engine.write().unwrap_or_else(|e| e.into_inner()) = new_engine;
         self.rule_count.store(count, Ordering::Relaxed);
     }
 
@@ -193,17 +197,21 @@ impl AdblockEngine {
 
     pub fn is_host_allowed(&self, host: &str) -> bool {
         let h = host.to_ascii_lowercase();
-        let list = self.allowlist.read().unwrap();
+        let list = self.allowlist.read().unwrap_or_else(|e| e.into_inner());
         list.contains(&h)
     }
 
     pub fn set_allowlist(&self, list: BTreeSet<String>) {
-        *self.allowlist.write().unwrap() = list;
+        let normalized: BTreeSet<String> = list
+            .into_iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        *self.allowlist.write().unwrap_or_else(|e| e.into_inner()) = normalized;
     }
 
     pub fn toggle_host(&self, host: &str) -> bool {
         let h = host.to_ascii_lowercase();
-        let mut list = self.allowlist.write().unwrap();
+        let mut list = self.allowlist.write().unwrap_or_else(|e| e.into_inner());
         if list.contains(&h) {
             list.remove(&h);
             false // voltou a bloquear
@@ -214,7 +222,13 @@ impl AdblockEngine {
     }
 
     pub fn allowlist_snapshot(&self) -> BTreeSet<String> {
-        self.allowlist.read().unwrap().clone()
+        self.allowlist.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn is_http_url(url: &str) -> bool {
+        url.len() >= 8
+            && (url[..7].eq_ignore_ascii_case("http://")
+                || url[..8].eq_ignore_ascii_case("https://"))
     }
 
     /// Indica se alguma lista padrão está ausente ou mais velha que `max_age_hours`.
@@ -245,7 +259,7 @@ impl AdblockEngine {
         if !self.is_enabled() {
             return None;
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
+        if !Self::is_http_url(url) {
             return None;
         }
         if let Some(host) = extract_host(url)
@@ -254,7 +268,11 @@ impl AdblockEngine {
             return None;
         }
 
-        let resources = self.engine.read().unwrap().url_cosmetic_resources(url);
+        let resources = self
+            .engine
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_cosmetic_resources(url);
         let mut selectors: Vec<&str> = resources
             .hide_selectors
             .iter()
@@ -280,7 +298,7 @@ impl AdblockEngine {
         }
         let css_json = serde_json::to_string(&css).ok()?;
         Some(format!(
-            "(()=>{{const id='klyro-cosmetic';let s=document.getElementById(id);if(!s){{s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}}if(s.textContent!=={css_json}){{s.textContent={css_json};}}}})();"
+            "(()=>{{const root=document.head||document.documentElement;if(!root)return;const id='klyro-cosmetic';let s=document.getElementById(id);if(!s){{s=document.createElement('style');s.id=id;root.appendChild(s);}}if(s.textContent!=={css_json}){{s.textContent={css_json};}}}})();"
         ))
     }
 
@@ -289,10 +307,15 @@ impl AdblockEngine {
         if !self.is_enabled() {
             return false;
         }
-        if !request_url.starts_with("http://") && !request_url.starts_with("https://") {
+        if !Self::is_http_url(request_url) {
             return false;
         }
-        if let Some(host) = extract_host(source_url)
+        let check_url = if resource_type == "document" {
+            request_url
+        } else {
+            source_url
+        };
+        if let Some(host) = extract_host(check_url)
             && self.is_host_allowed(&host)
         {
             return false;
@@ -301,7 +324,11 @@ impl AdblockEngine {
         let Ok(req) = Request::new(request_url, source_url, resource_type, "GET") else {
             return false;
         };
-        let result = self.engine.read().unwrap().check_network_request(&req);
+        let result = self
+            .engine
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_network_request(&req);
         let matched = result.filter.is_some() && (result.exception.is_none() || result.important);
         if matched {
             self.total_blocked.fetch_add(1, Ordering::Relaxed);

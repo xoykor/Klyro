@@ -3,6 +3,7 @@ mod context_menu;
 mod dialogs;
 mod favicons;
 pub mod state;
+mod theme_store;
 
 use crate::cef_host::{CefHost, ViewportRect};
 use crate::platform::extract_xid;
@@ -78,6 +79,10 @@ fn scale_css(raw: &str, scale: f64) -> String {
     out
 }
 
+thread_local! {
+    static THEME_CSS_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+}
+
 fn apply_css(ui_scale: f64) {
     let provider = gtk::CssProvider::new();
     let mut css = scale_css(include_str!("style.css"), ui_scale);
@@ -96,6 +101,39 @@ fn apply_css(ui_scale: f64) {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+}
+
+fn apply_custom_theme_css(state: &SharedState) {
+    let (themes_dir, theme_id, accent_override) = {
+        let st = state.borrow();
+        (
+            st.paths.themes_dir.clone(),
+            st.config.theme_id.clone(),
+            st.config.accent_color.clone(),
+        )
+    };
+    let theme = theme_id
+        .as_deref()
+        .and_then(|id| klyro_core::load_theme_by_id(&themes_dir, id));
+    let css = klyro_core::generate_theme_css(theme.as_ref(), accent_override.as_deref());
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    THEME_CSS_PROVIDER.with(|slot| {
+        if let Some(old) = slot.borrow_mut().take() {
+            gtk::style_context_remove_provider_for_display(&display, &old);
+        }
+        if !css.is_empty() {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(&css);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            );
+            *slot.borrow_mut() = Some(provider);
+        }
+    });
 }
 
 pub(crate) fn is_internal_url(url: &str) -> bool {
@@ -232,6 +270,9 @@ fn build_tab_icon_widget(
     }
     let badge = gtk::Label::new(Some(&tab_monogram(tab)));
     badge.add_css_class("klyro-tab-badge");
+    badge.add_css_class("klyro-favicon-letter");
+    badge.set_halign(gtk::Align::Center);
+    badge.set_valign(gtk::Align::Center);
     if tab.hibernated {
         badge.add_css_class("hibernated");
     }
@@ -268,6 +309,7 @@ pub fn build_window(
     );
 
     let state: SharedState = Rc::new(RefCell::new(app_state));
+    apply_custom_theme_css(&state);
     let cef_host = {
         let st = state.borrow();
         Rc::new(RefCell::new(CefHost::new(
@@ -276,6 +318,10 @@ pub fn build_window(
             st.adblock.clone(),
         )))
     };
+
+    let tab_zooms: Rc<RefCell<HashMap<TabId, u32>>> = Rc::new(RefCell::new(HashMap::new()));
+    let shutting_down = Rc::new(Cell::new(false));
+    let open_perm_origins: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -556,6 +602,8 @@ pub fn build_window(
         let host_shorts = cef_host.clone();
         let nav_ref = navigate_active_ref.clone();
         let st_sub = state.clone();
+        let st_theme = state.clone();
+        let fav_clear = favicons.clone();
         let rb_ref = rebuild_tabs_ref.clone();
         let sync_flag = syncing_internal_subtab.clone();
         dialogs::build_settings_tab_view(
@@ -566,6 +614,12 @@ pub fn build_window(
             }),
             Rc::new(move |enabled| {
                 host_shorts.borrow().set_block_youtube_shorts(enabled);
+            }),
+            Rc::new(move || {
+                apply_custom_theme_css(&st_theme);
+            }),
+            Rc::new(move || {
+                fav_clear.borrow_mut().clear();
             }),
             Rc::new(move |url| {
                 if let Some(nav) = nav_ref.borrow().clone() {
@@ -602,8 +656,13 @@ pub fn build_window(
     content_stack.add_named(&settings_tab_view.root, Some("settings"));
     content_stack.set_visible_child_name("browser");
 
+    let load_progress = gtk::ProgressBar::new();
+    load_progress.add_css_class("klyro-load-progress");
+    load_progress.set_visible(false);
+
     body.append(&sidebar);
     body.append(&content_stack);
+    root.append(&load_progress);
     root.append(&body);
     window.set_content(Some(&root));
 
@@ -669,16 +728,39 @@ pub fn build_window(
         let settings_stack = settings_tab_view.stack.clone();
         let settings_refresh = settings_tab_view.refresh_all.clone();
         let sync_flag = syncing_internal_subtab.clone();
+        let back_btn = back_btn.clone();
+        let fwd_btn = fwd_btn.clone();
+        let zoom_btn_ref = zoom_btn.clone();
+        let tab_zooms_ref = tab_zooms.clone();
+        let load_prog_ref = load_progress.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         Rc::new(move || {
             let st = state.borrow();
             let host = cef_host.borrow();
-            let total_blocked = st.adblock.total_blocked();
-            adblock_pill.set_text(&format!("{total_blocked} blq"));
 
             if let Some(tab) = st.tabs.active_tab() {
                 let is_internal = is_internal_url(&tab.url);
                 let is_blank = tab.url.is_empty() || tab.url == "about:blank";
+
+                // Mostra contagem de bloqueios DA ABA ATUAL (e oculta em aba vazia/interna).
+                if is_blank || is_internal || !st.adblock.is_enabled() {
+                    adblock_pill.set_visible(false);
+                } else {
+                    adblock_pill.set_visible(true);
+                    adblock_pill.set_text(&format!("{} blq", tab.blocked_count));
+                }
+
+                back_btn.set_sensitive(!is_internal && !is_blank && tab.can_go_back);
+                fwd_btn.set_sensitive(!is_internal && !is_blank && tab.can_go_forward);
+
+                let z = tab_zooms_ref.borrow().get(&tab.id).copied().unwrap_or(100);
+                zoom_btn_ref.set_label(&format!("{z}%"));
+                zoom_btn_ref.set_visible(z != 100 && !is_internal && !is_blank);
+
+                load_prog_ref.set_visible(tab.is_loading && !is_internal && !is_blank);
+                if tab.is_loading {
+                    load_prog_ref.pulse();
+                }
 
                 window.set_title(Some(&format!("{} — Klyro", tab.display_title())));
                 if !url_focused.get() && !entry_has_focus(&url_entry) {
@@ -698,12 +780,13 @@ pub fn build_window(
                 } else {
                     url_box.remove_css_class("incognito");
                 }
-                let bookmarked = !is_internal && st.storage.is_bookmarked(&tab.url);
+                let bookmarked = !is_internal && !is_blank && st.storage.is_bookmarked(&tab.url);
                 star_btn.set_icon_name(if bookmarked {
                     "starred-symbolic"
                 } else {
                     "non-starred-symbolic"
                 });
+                star_btn.set_visible(!is_internal && !is_blank);
                 star_btn.set_sensitive(!is_internal && !is_blank);
 
                 let is_https = tab.url.starts_with("https://");
@@ -1089,7 +1172,7 @@ pub fn build_window(
             };
 
             if collapsed {
-                for tab in pinned.into_iter().chain(normal.into_iter()) {
+                for tab in pinned.into_iter().chain(normal) {
                     let btn = gtk::Button::new();
                     btn.add_css_class("flat");
                     btn.add_css_class("klyro-rail-tab");
@@ -1185,6 +1268,8 @@ pub fn build_window(
                         }
                         audio_btn.set_halign(gtk::Align::End);
                         audio_btn.set_valign(gtk::Align::End);
+                        audio_btn.set_margin_end(2);
+                        audio_btn.set_margin_bottom(2);
                         audio_btn.set_tooltip_text(Some(if tab.muted {
                             "Reativar som da aba"
                         } else {
@@ -1767,9 +1852,7 @@ pub fn build_window(
             }
             rebuild_tabs();
             suppress_ac.set(true);
-            if is_blank {
-                url_entry.set_text("");
-            }
+            url_entry.set_text(if is_blank { "" } else { url.as_str() });
             url_entry.grab_focus();
             url_entry.select_region(0, -1);
             suppress_ac.set(false);
@@ -1882,7 +1965,13 @@ pub fn build_window(
             let is_https = url.starts_with("https://");
             let is_youtube = host_name
                 .as_deref()
-                .map(|h| h.ends_with("youtube.com") || h.ends_with("youtu.be"))
+                .map(|h| {
+                    let hl = h.to_ascii_lowercase();
+                    hl == "youtube.com"
+                        || hl.ends_with(".youtube.com")
+                        || hl == "youtu.be"
+                        || hl.ends_with(".youtu.be")
+                })
                 .unwrap_or(false);
 
             let popover = gtk::Popover::builder()
@@ -1892,9 +1981,11 @@ pub fn build_window(
                 .build();
             popover.add_css_class("klyro-shield-popover");
             popover.set_parent(btn);
-            let pop_cleanup = popover.clone();
+            let pop_weak = popover.downgrade();
             popover.connect_closed(move |_| {
-                pop_cleanup.unparent();
+                if let Some(p) = pop_weak.upgrade() {
+                    p.unparent();
+                }
             });
 
             let box_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -1985,10 +2076,12 @@ pub fn build_window(
             reload_hint_btn.set_visible(!is_blank && !is_internal);
             {
                 let h_rel = host.clone();
-                let pop_rel = popover.clone();
+                let pop_rel = popover.downgrade();
                 reload_hint_btn.connect_clicked(move |_| {
                     h_rel.borrow().reload(tab_id);
-                    pop_rel.popdown();
+                    if let Some(p) = pop_rel.upgrade() {
+                        p.popdown();
+                    }
                 });
             }
 
@@ -2062,6 +2155,7 @@ pub fn build_window(
                     ("mic", "Microfone"),
                     ("camera", "Câmera"),
                     ("notifications", "Notificações"),
+                    ("geolocation", "Localização"),
                 ] {
                     let p_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                     let p_lbl = gtk::Label::new(Some(perm_label));
@@ -2284,7 +2378,9 @@ pub fn build_window(
                 (true, false, gtk::gdk::Key::d) | (true, false, gtk::gdk::Key::D) => {
                     {
                         let st = state.borrow();
-                        if let Some(tab) = st.tabs.active_tab() {
+                        if let Some(tab) = st.tabs.active_tab()
+                            && !is_blank_or_internal(&tab.url)
+                        {
                             if st.storage.is_bookmarked(&tab.url) {
                                 let _ = st.storage.remove_bookmark(&tab.url);
                             } else {
@@ -2318,7 +2414,11 @@ pub fn build_window(
         let state = state.clone();
         let cef_host = cef_host.clone();
         let rebuild = rebuild_tabs.clone();
+        let shut_hib = shutting_down.clone();
         gtk::glib::timeout_add_local(Duration::from_secs(30), move || {
+            if shut_hib.get() {
+                return gtk::glib::ControlFlow::Break;
+            }
             let hibernated = {
                 let mut st = state.borrow_mut();
                 if !st.config.hibernation_enabled {
@@ -2394,21 +2494,36 @@ pub fn build_window(
         let ac_pending_icons = ac_pending_icons.clone();
         let bg_pulse_tabs = bg_pulse_tabs.clone();
         let release_url_pump = release_url_bar_focus.clone();
-        let last_rect = Rc::new(RefCell::new((0i32, 0i32, 0i32, 0i32)));
+        let refresh_dl = settings_tab_view.refresh_downloads.clone();
+        let tab_zooms_pump = tab_zooms.clone();
+        let shut_pump = shutting_down.clone();
+        let perm_origins_pump = open_perm_origins.clone();
+        let last_rect = Rc::new(RefCell::new((0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)));
         let win_w = window.clone();
         let cs_pump = content_stack.clone();
 
         let interval_ms = if cfg!(feature = "cef-backend") { 16 } else { 250 };
         gtk::glib::timeout_add_local(Duration::from_millis(interval_ms), move || {
+            if shut_pump.get() {
+                return gtk::glib::ControlFlow::Break;
+            }
             if cfg!(feature = "cef-backend")
                 && cs_pump.visible_child_name().as_deref() == Some("browser")
                 && let Some(bounds) = viewport.compute_bounds(&win_w)
             {
+                let sf = win_w.scale_factor().max(1);
+                let (tx, ty) = win_w
+                    .native()
+                    .map(|n| n.surface_transform())
+                    .unwrap_or((0.0, 0.0));
                 let cur = (
                     bounds.x().round() as i32,
                     bounds.y().round() as i32,
                     bounds.width().round() as i32,
                     bounds.height().round() as i32,
+                    sf,
+                    tx.round() as i32,
+                    ty.round() as i32,
                 );
                 if *last_rect.borrow() != cur && cur.2 > 0 && cur.3 > 0 {
                     *last_rect.borrow_mut() = cur;
@@ -2460,6 +2575,11 @@ pub fn build_window(
                     BrowserEvent::UrlChanged { tab_id, url } => {
                         let mut st = state.borrow_mut();
                         if let Some(tab) = st.tabs.get_mut(tab_id) {
+                            let old_host = extract_host(&tab.url);
+                            let new_host = extract_host(&url);
+                            if old_host != new_host {
+                                tab.favicon_url = None;
+                            }
                             tab.url = url.clone();
                             let incog = tab.incognito;
                             if !incog && !is_blank_or_internal(&url) {
@@ -2486,6 +2606,7 @@ pub fn build_window(
                         }
                     }
                     BrowserEvent::ZoomChanged { tab_id, percent } => {
+                        tab_zooms_pump.borrow_mut().insert(tab_id, percent);
                         if state.borrow().tabs.active_id() == Some(tab_id) {
                             zoom_btn.set_label(&format!("{percent}%"));
                             zoom_btn.set_visible(percent != 100);
@@ -2531,11 +2652,19 @@ pub fn build_window(
                         };
                         let xid = extract_xid(&viewport);
                         let mut host = cef_host.borrow_mut();
-                        host.ensure_browser_with_visibility(id, &url, incognito, xid, activate);
-                        if activate {
-                            host.set_active_tab(id);
+                        if is_blank_or_internal(&url) {
+                            if activate {
+                                host.set_active_tab(id);
+                                host.release_focus_to_gtk(xid);
+                            }
                         } else {
-                            bg_pulse_tabs.borrow_mut().insert(id);
+                            host.ensure_browser_with_visibility(id, &url, incognito, xid, activate);
+                            if activate {
+                                host.set_active_tab(id);
+                                host.focus_browser(id);
+                            } else {
+                                bg_pulse_tabs.borrow_mut().insert(id);
+                            }
                         }
                         need_rebuild = true;
                     }
@@ -2574,6 +2703,7 @@ pub fn build_window(
                             download_ids
                                 .borrow_mut()
                                 .insert(download_key, (db_id, resolved_path, is_pdf));
+                            refresh_dl();
                         }
                     }
                     BrowserEvent::DownloadUpdated {
@@ -2611,6 +2741,7 @@ pub fn build_window(
                             } else if cancelled {
                                 download_ids.borrow_mut().remove(&download_key);
                             }
+                            refresh_dl();
                         }
                     }
                     BrowserEvent::CredentialsSubmitted {
@@ -2627,11 +2758,18 @@ pub fn build_window(
                         origin,
                         permissions,
                     } => {
+                        let dedup_key = format!("{origin}|{}", permissions.join(","));
+                        if !perm_origins_pump.borrow_mut().insert(dedup_key.clone()) {
+                            cef_host.borrow().respond_permission(request_id, false);
+                            continue;
+                        }
+                        let can_persist = !origin.is_empty();
                         let perm_labels: Vec<&str> = permissions
                             .iter()
                             .map(|p| match p.as_str() {
                                 "mic" => "Microfone",
                                 "camera" => "Câmera",
+                                "screen" => "Tela",
                                 "notifications" => "Notificações",
                                 "geolocation" => "Localização",
                                 other => other,
@@ -2673,6 +2811,7 @@ pub fn build_window(
                         let once_btn = gtk::Button::with_label("Permitir desta vez");
                         let always_btn = gtk::Button::with_label("Sempre permitir");
                         always_btn.add_css_class("suggested-action");
+                        always_btn.set_visible(can_persist);
                         actions.append(&deny_btn);
                         actions.append(&once_btn);
                         actions.append(&always_btn);
@@ -2728,7 +2867,10 @@ pub fn build_window(
                         {
                             let h = cef_host.clone();
                             let ans = answered.clone();
+                            let po = perm_origins_pump.clone();
+                            let dk = dedup_key.clone();
                             dlg.connect_close_request(move |_| {
+                                po.borrow_mut().remove(&dk);
                                 if !ans.get() {
                                     h.borrow().respond_permission(request_id, false);
                                 }
@@ -2736,6 +2878,21 @@ pub fn build_window(
                             });
                         }
                         dlg.present();
+                    }
+                    BrowserEvent::BrowserClosed { tab_id } => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.tabs.close_tab(tab_id);
+                            if st.tabs.tabs().is_empty() {
+                                let home = st.config.home_url.clone();
+                                st.tabs.create_tab(home, false, false, true);
+                            }
+                            st.persist_session();
+                        }
+                        let mut h = cef_host.borrow_mut();
+                        ensure_active_tab_browser(&state, &mut h, &viewport);
+                        drop(h);
+                        need_rebuild = true;
                     }
                     BrowserEvent::BrowserFocused => {
                         release_url_pump();
@@ -2751,11 +2908,13 @@ pub fn build_window(
         });
     }
 
-    // Salva sessão e encerra CEF ao fechar a janela.
+    // Salva sessão, cancela timers e encerra CEF ao fechar a janela.
     {
         let state = state.clone();
         let cef_host = cef_host.clone();
+        let shut = shutting_down.clone();
         window.connect_close_request(move |_| {
+            shut.set(true);
             state.borrow().persist_session();
             cef_host.borrow_mut().shutdown();
             gtk::glib::Propagation::Proceed

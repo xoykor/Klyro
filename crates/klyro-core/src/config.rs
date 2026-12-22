@@ -1,8 +1,10 @@
+use crate::url_bar::extract_origin;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 /// Tema visual da interface nativa do Klyro.
@@ -61,6 +63,10 @@ impl SearchEngine {
 #[serde(default)]
 pub struct KlyroConfig {
     pub theme: ThemeMode,
+    /// ID do tema customizado/loja (Firefox AMO ou Chrome Web Store) em `~/.config/klyro/themes/<id>`.
+    pub theme_id: Option<String>,
+    /// Cor de destaque opcional em hex (ex.: `"#34d399"`).
+    pub accent_color: Option<String>,
     /// Força modo escuro seletivo do Chromium (`WebContentsForceDark`) em todos os sites.
     pub force_dark_web: bool,
     pub search_engine: SearchEngine,
@@ -98,6 +104,8 @@ impl Default for KlyroConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            theme_id: None,
+            accent_color: None,
             force_dark_web: true,
             search_engine: SearchEngine::Bing,
             home_url: "about:blank".to_string(),
@@ -129,45 +137,81 @@ impl KlyroConfig {
         }
         let raw = fs::read_to_string(&paths.config_file)
             .with_context(|| format!("Falha ao ler {}", paths.config_file.display()))?;
-        let cfg: Self = toml::from_str(&raw).unwrap_or_else(|err| {
-            tracing::warn!("Configuração inválida ({err}), restaurando padrões.");
+        let mut cfg: Self = toml::from_str(&raw).unwrap_or_else(|err| {
+            tracing::warn!("Configuração inválida ({err}), salvando backup e restaurando padrões.");
+            let backup = paths.config_file.with_extension("toml.bak");
+            let _ = fs::copy(&paths.config_file, backup);
             Self::default()
         });
+        cfg.sidebar_width = cfg.sidebar_width.clamp(160, 520);
+        cfg.hibernation_minutes = cfg.hibernation_minutes.clamp(1, 24 * 60);
+        cfg.clipboard_clear_seconds = cfg.clipboard_clear_seconds.clamp(5, 600);
+        if cfg
+            .download_dir
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            cfg.download_dir = None;
+        }
         Ok(cfg)
     }
 
     pub fn save(&self, paths: &KlyroPaths) -> Result<()> {
-        if let Some(parent) = paths.config_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = paths
+            .config_file
+            .parent()
+            .context("config.toml sem diretório pai")?;
+        fs::create_dir_all(parent)?;
         let content = toml::to_string_pretty(self).context("Falha ao serializar config.toml")?;
-        fs::write(&paths.config_file, content)
-            .with_context(|| format!("Falha ao gravar {}", paths.config_file.display()))?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("config.")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .context("Falha ao criar arquivo temporário para config.toml")?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&paths.config_file)
+            .map_err(|e| anyhow::anyhow!("Falha ao gravar {}: {}", paths.config_file.display(), e.error))?;
         Ok(())
     }
 
+    fn normalize_perm_origin(origin: &str) -> String {
+        extract_origin(origin).unwrap_or_else(|| origin.trim().trim_end_matches('/').to_ascii_lowercase())
+    }
+
     pub fn is_site_permission_allowed(&self, origin: &str, perm: &str) -> bool {
+        let key = Self::normalize_perm_origin(origin);
+        if key.is_empty() {
+            return false;
+        }
         self.allowed_site_permissions
-            .get(origin)
+            .get(&key)
+            .or_else(|| self.allowed_site_permissions.get(origin))
             .is_some_and(|set| set.contains(perm))
     }
 
     pub fn set_site_permission(&mut self, origin: &str, perm: &str, allowed: bool) {
+        let key = Self::normalize_perm_origin(origin);
+        if key.is_empty() {
+            return;
+        }
         if allowed {
             self.allowed_site_permissions
-                .entry(origin.to_string())
+                .entry(key)
                 .or_default()
                 .insert(perm.to_string());
-        } else if let Some(set) = self.allowed_site_permissions.get_mut(origin) {
+        } else if let Some(set) = self.allowed_site_permissions.get_mut(&key) {
             set.remove(perm);
             if set.is_empty() {
-                self.allowed_site_permissions.remove(origin);
+                self.allowed_site_permissions.remove(&key);
             }
         }
     }
 
     pub fn resolved_download_dir(&self) -> PathBuf {
-        if let Some(dir) = &self.download_dir {
+        if let Some(dir) = &self.download_dir
+            && !dir.as_os_str().is_empty()
+        {
             return dir.clone();
         }
         if let Some(user_dirs) = directories::UserDirs::new()
@@ -177,7 +221,7 @@ impl KlyroConfig {
         }
         std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join("Downloads"))
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 }
 
@@ -186,6 +230,7 @@ impl KlyroConfig {
 pub struct KlyroPaths {
     pub config_dir: PathBuf,
     pub config_file: PathBuf,
+    pub themes_dir: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub db_file: PathBuf,
@@ -204,6 +249,7 @@ impl KlyroPaths {
         let cache_dir = proj.cache_dir().to_path_buf();
         let paths = Self {
             config_file: config_dir.join("config.toml"),
+            themes_dir: config_dir.join("themes"),
             db_file: data_dir.join("klyro.sqlite3"),
             vault_file: data_dir.join("vault.bin"),
             adblock_dir: data_dir.join("adblock"),
@@ -220,6 +266,7 @@ impl KlyroPaths {
     pub fn ensure_dirs(&self) -> Result<()> {
         for dir in [
             &self.config_dir,
+            &self.themes_dir,
             &self.data_dir,
             &self.cache_dir,
             &self.adblock_dir,
@@ -228,6 +275,11 @@ impl KlyroPaths {
         ] {
             fs::create_dir_all(dir)
                 .with_context(|| format!("Falha ao criar diretório {}", dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
         }
         Ok(())
     }
