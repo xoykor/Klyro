@@ -238,8 +238,18 @@ fn build_tab_icon_widget(
     badge.upcast()
 }
 
+/// Handle retornado por `build_window` para focar a janela e abrir URLs externas (instância única).
+pub struct ExternalOpenHandle {
+    pub window: adw::ApplicationWindow,
+    pub open_url: Rc<dyn Fn(String)>,
+}
+
 /// Constrói a janela principal híbrida do Klyro (barra de título + autocomplete + favicons + menu contextual).
-pub fn build_window(app: &adw::Application, app_state: AppState) {
+pub fn build_window(
+    app: &adw::Application,
+    app_state: AppState,
+    initial_urls: Vec<String>,
+) -> ExternalOpenHandle {
     let ui_scale = detect_ui_scale();
     tracing::info!("Escala de interface detectada: {ui_scale:.2}x");
     apply_css(ui_scale);
@@ -2449,6 +2459,46 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         });
     }
 
+    let open_external_url: Rc<dyn Fn(String)> = {
+        let state = state.clone();
+        let cef_host = cef_host.clone();
+        let viewport = viewport.clone();
+        let rebuild_tabs = rebuild_tabs.clone();
+        let window = window.clone();
+        let reset_freeze = reset_tab_freeze.clone();
+        Rc::new(move |raw: String| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                window.present();
+                return;
+            }
+            reset_freeze();
+            let (id, resolved) = {
+                let mut st = state.borrow_mut();
+                let resolved = resolve_input(trimmed, st.config.search_engine);
+                let id = st.tabs.create_tab(resolved.clone(), false, false, true);
+                if !is_blank_or_internal(&resolved) {
+                    let _ = st.storage.record_visit(&resolved, "");
+                }
+                st.persist_session();
+                (id, resolved)
+            };
+            let xid = extract_xid(&viewport);
+            let mut host = cef_host.borrow_mut();
+            if is_blank_or_internal(&resolved) {
+                host.set_active_tab(id);
+                host.release_focus_to_gtk(xid);
+            } else {
+                host.ensure_browser(id, &resolved, false, xid);
+                host.set_active_tab(id);
+                host.focus_browser(id);
+            }
+            drop(host);
+            rebuild_tabs();
+            window.present();
+        })
+    };
+
     // Salva sessão e encerra CEF ao fechar a janela.
     {
         let state = state.clone();
@@ -2469,10 +2519,28 @@ pub fn build_window(app: &adw::Application, app_state: AppState) {
         let cef_host = cef_host.clone();
         let viewport = viewport.clone();
         let sync_bounds = sync_viewport_bounds.clone();
+        let open_ext = open_external_url.clone();
         gtk::glib::idle_add_local_once(move || {
             sync_bounds();
-            let mut host = cef_host.borrow_mut();
-            ensure_active_tab_browser(&state, &mut host, &viewport);
+            if initial_urls.is_empty() {
+                let mut host = cef_host.borrow_mut();
+                ensure_active_tab_browser(&state, &mut host, &viewport);
+            } else {
+                for url in initial_urls {
+                    open_ext(url);
+                }
+            }
         });
+    }
+    #[cfg(not(feature = "cef-backend"))]
+    {
+        for url in initial_urls {
+            open_external_url(url);
+        }
+    }
+
+    ExternalOpenHandle {
+        window,
+        open_url: open_external_url,
     }
 }

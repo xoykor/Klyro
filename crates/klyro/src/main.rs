@@ -3,7 +3,29 @@ mod platform;
 mod ui;
 
 use adw::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 use ui::state::AppState;
+
+fn collect_cli_urls() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
+        .collect()
+}
+
+fn cli_arg_to_gfile(arg: &str) -> gtk::gio::File {
+    if arg.contains("://") || arg.starts_with("about:") || arg.starts_with("data:") {
+        gtk::gio::File::for_uri(arg)
+    } else {
+        let p = std::path::Path::new(arg);
+        if p.exists() {
+            gtk::gio::File::for_path(p)
+        } else {
+            gtk::gio::File::for_uri(arg)
+        }
+    }
+}
 
 fn main() {
     // Subprocesso isolado para ler logins.json/key4.db via libnss3.so sem tocar no TrustStoreNSS do CEF.
@@ -21,6 +43,8 @@ fn main() {
         ));
     }
 
+    let is_cef_subprocess = std::env::args().any(|a| a.starts_with("--type="));
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -29,22 +53,54 @@ fn main() {
         .init();
 
     #[cfg(feature = "cef-backend")]
+    if is_cef_subprocess {
+        let paths = klyro_core::KlyroPaths::discover().expect("Diretórios XDG indisponíveis");
+        let cfg = klyro_core::KlyroConfig::load(&paths).unwrap_or_default();
+        if let Ok(Some(exit_code)) = cef_host::execute_subprocess_or_prepare(&cfg) {
+            std::process::exit(exit_code);
+        }
+        std::process::exit(0);
+    }
+    let _ = is_cef_subprocess;
+
+    // Embutimento X11/XWayland zero-copy GPU exige GDK_BACKEND=x11 antes da init do GTK4.
+    if std::env::var_os("GDK_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some() {
+        unsafe {
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
+    }
+
+    let cli_urls = collect_cli_urls();
+    let app = adw::Application::builder()
+        .application_id("br.klyro.Browser")
+        .flags(gtk::gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+
+    // Instância única via D-Bus: se o Klyro já estiver aberto, encaminha os links
+    // diretamente para a janela existente sem esbarrar no SingletonLock do CEF.
+    if let Err(err) = app.register(gtk::gio::Cancellable::NONE) {
+        tracing::warn!("Falha ao registrar D-Bus do Klyro: {err}");
+    } else if app.is_remote() {
+        if cli_urls.is_empty() {
+            app.activate();
+        } else {
+            let files: Vec<gtk::gio::File> =
+                cli_urls.iter().map(|u| cli_arg_to_gfile(u)).collect();
+            app.open(&files, "");
+        }
+        return;
+    }
+
+    #[cfg(feature = "cef-backend")]
     let _cef_runtime = {
         let paths = klyro_core::KlyroPaths::discover().expect("Diretórios XDG indisponíveis");
         let cfg = klyro_core::KlyroConfig::load(&paths).unwrap_or_default();
 
-        // Embutimento X11/XWayland zero-copy GPU exige GDK_BACKEND=x11 antes da init do GTK4.
-        if std::env::var_os("GDK_BACKEND").is_none() && std::env::var_os("DISPLAY").is_some() {
-            unsafe {
-                std::env::set_var("GDK_BACKEND", "x11");
-            }
-        }
-
-        // Subprocessos do Chromium (renderer/gpu/utility/zygote) saem imediatamente aqui.
+        // Prepara ambiente/flags CEF no processo principal antes de inicializar o Chromium.
         match cef_host::execute_subprocess_or_prepare(&cfg) {
             Ok(Some(exit_code)) => std::process::exit(exit_code),
             Ok(None) => {}
-            Err(err) => tracing::error!("Erro no subprocesso CEF: {err}"),
+            Err(err) => tracing::error!("Erro ao preparar CEF: {err}"),
         }
 
         match cef_host::initialize_cef(&cfg, &paths) {
@@ -56,16 +112,49 @@ fn main() {
         }
     };
 
-    let app = adw::Application::builder()
-        .application_id("br.klyro.Browser")
-        .build();
+    let handle_slot: Rc<RefCell<Option<ui::ExternalOpenHandle>>> = Rc::new(RefCell::new(None));
+    let initial_urls_slot: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(cli_urls));
 
-    app.connect_activate(|app| match AppState::load() {
-        Ok(state) => ui::build_window(app, state),
-        Err(err) => {
-            tracing::error!("Falha ao inicializar Klyro: {err:#}");
-        }
-    });
+    {
+        let handle_slot = handle_slot.clone();
+        let initial_urls_slot = initial_urls_slot.clone();
+        app.connect_activate(move |app| {
+            if let Some(h) = handle_slot.borrow().as_ref() {
+                h.window.present();
+                return;
+            }
+            let init_urls = std::mem::take(&mut *initial_urls_slot.borrow_mut());
+            match AppState::load() {
+                Ok(state) => {
+                    *handle_slot.borrow_mut() = Some(ui::build_window(app, state, init_urls));
+                }
+                Err(err) => {
+                    tracing::error!("Falha ao inicializar Klyro: {err:#}");
+                }
+            }
+        });
+    }
+    {
+        let handle_slot = handle_slot.clone();
+        app.connect_open(move |app, files, _| {
+            let urls: Vec<String> = files.iter().map(|f| f.uri().to_string()).collect();
+            if let Some(h) = handle_slot.borrow().as_ref() {
+                h.window.present();
+                for u in urls {
+                    (h.open_url)(u);
+                }
+                return;
+            }
+            match AppState::load() {
+                Ok(state) => {
+                    *handle_slot.borrow_mut() = Some(ui::build_window(app, state, urls));
+                }
+                Err(err) => {
+                    tracing::error!("Falha ao inicializar Klyro: {err:#}");
+                }
+            }
+        });
+    }
 
     let _exit = app.run_with_args::<&str>(&[]);
 
