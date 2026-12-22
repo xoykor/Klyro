@@ -284,7 +284,8 @@ pub fn build_window(
         .default_height(840)
         .build();
 
-    let download_ids: Rc<RefCell<HashMap<u32, i64>>> = Rc::new(RefCell::new(HashMap::new()));
+    let download_ids: Rc<RefCell<HashMap<u32, (i64, String, bool)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
@@ -2239,6 +2240,46 @@ pub fn build_window(
         });
     }
 
+    let open_external_url: Rc<dyn Fn(String)> = {
+        let state = state.clone();
+        let cef_host = cef_host.clone();
+        let viewport = viewport.clone();
+        let rebuild_tabs = rebuild_tabs.clone();
+        let window = window.clone();
+        let reset_freeze = reset_tab_freeze.clone();
+        Rc::new(move |raw: String| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                window.present();
+                return;
+            }
+            reset_freeze();
+            let (id, resolved) = {
+                let mut st = state.borrow_mut();
+                let resolved = resolve_input(trimmed, st.config.search_engine);
+                let id = st.tabs.create_tab(resolved.clone(), false, false, true);
+                if !is_blank_or_internal(&resolved) {
+                    let _ = st.storage.record_visit(&resolved, "");
+                }
+                st.persist_session();
+                (id, resolved)
+            };
+            let xid = extract_xid(&viewport);
+            let mut host = cef_host.borrow_mut();
+            if is_blank_or_internal(&resolved) {
+                host.set_active_tab(id);
+                host.release_focus_to_gtk(xid);
+            } else {
+                host.ensure_browser(id, &resolved, false, xid);
+                host.set_active_tab(id);
+                host.focus_browser(id);
+            }
+            drop(host);
+            rebuild_tabs();
+            window.present();
+        })
+    };
+
     // Bomba de eventos CEF + Favicons → UI GTK4 (sem borrow durante `pump_cef_work()`)
     {
         let state = state.clone();
@@ -2247,6 +2288,7 @@ pub fn build_window(
         let rebuild = rebuild_tabs.clone();
         let refresh = refresh_viewport_info.clone();
         let download_ids = download_ids.clone();
+        let open_ext_dl = open_external_url.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         let favicons = favicons.clone();
         let ac_pending_icons = ac_pending_icons.clone();
@@ -2405,15 +2447,32 @@ pub fn build_window(
                         download_key,
                         url,
                         suggested_name,
+                        file_path,
+                        mime_type,
                         total_bytes,
                     } => {
-                        let st = state.borrow();
-                        let path = st.config.resolved_download_dir().join(suggested_name);
+                        let resolved_path = if file_path.is_empty() {
+                            state
+                                .borrow()
+                                .config
+                                .resolved_download_dir()
+                                .join(&suggested_name)
+                                .display()
+                                .to_string()
+                        } else {
+                            file_path
+                        };
+                        let is_pdf = mime_type.eq_ignore_ascii_case("application/pdf")
+                            || resolved_path.to_ascii_lowercase().ends_with(".pdf");
                         if let Ok(db_id) =
-                            st.storage
-                                .add_download(&url, &path.display().to_string(), total_bytes)
+                            state
+                                .borrow()
+                                .storage
+                                .add_download(&url, &resolved_path, total_bytes)
                         {
-                            download_ids.borrow_mut().insert(download_key, db_id);
+                            download_ids
+                                .borrow_mut()
+                                .insert(download_key, (db_id, resolved_path, is_pdf));
                         }
                     }
                     BrowserEvent::DownloadUpdated {
@@ -2423,7 +2482,8 @@ pub fn build_window(
                         completed,
                         cancelled,
                     } => {
-                        if let Some(&db_id) = download_ids.borrow().get(&download_key) {
+                        let entry = download_ids.borrow().get(&download_key).cloned();
+                        if let Some((db_id, file_path, is_pdf)) = entry {
                             let status = if cancelled {
                                 klyro_core::DownloadStatus::Cancelled
                             } else if completed {
@@ -2437,6 +2497,19 @@ pub fn build_window(
                                 total_bytes,
                                 status,
                             );
+                            if completed && !cancelled {
+                                download_ids.borrow_mut().remove(&download_key);
+                                // Abre PDFs automaticamente em nova aba (funciona inclusive para
+                                // PDFs gerados via POST/attachment como histórico e declaração do SIGAA).
+                                if is_pdf {
+                                    let uri = gtk::gio::File::for_path(&file_path).uri();
+                                    let open_fn = open_ext_dl.clone();
+                                    let uri_s = uri.to_string();
+                                    gtk::glib::idle_add_local_once(move || open_fn(uri_s));
+                                }
+                            } else if cancelled {
+                                download_ids.borrow_mut().remove(&download_key);
+                            }
                         }
                     }
                     BrowserEvent::CredentialsSubmitted {
@@ -2458,46 +2531,6 @@ pub fn build_window(
             gtk::glib::ControlFlow::Continue
         });
     }
-
-    let open_external_url: Rc<dyn Fn(String)> = {
-        let state = state.clone();
-        let cef_host = cef_host.clone();
-        let viewport = viewport.clone();
-        let rebuild_tabs = rebuild_tabs.clone();
-        let window = window.clone();
-        let reset_freeze = reset_tab_freeze.clone();
-        Rc::new(move |raw: String| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                window.present();
-                return;
-            }
-            reset_freeze();
-            let (id, resolved) = {
-                let mut st = state.borrow_mut();
-                let resolved = resolve_input(trimmed, st.config.search_engine);
-                let id = st.tabs.create_tab(resolved.clone(), false, false, true);
-                if !is_blank_or_internal(&resolved) {
-                    let _ = st.storage.record_visit(&resolved, "");
-                }
-                st.persist_session();
-                (id, resolved)
-            };
-            let xid = extract_xid(&viewport);
-            let mut host = cef_host.borrow_mut();
-            if is_blank_or_internal(&resolved) {
-                host.set_active_tab(id);
-                host.release_focus_to_gtk(xid);
-            } else {
-                host.ensure_browser(id, &resolved, false, xid);
-                host.set_active_tab(id);
-                host.focus_browser(id);
-            }
-            drop(host);
-            rebuild_tabs();
-            window.present();
-        })
-    };
 
     // Salva sessão e encerra CEF ao fechar a janela.
     {

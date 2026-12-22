@@ -15,7 +15,7 @@ pub enum BrowserEvent {
     BlockedCountChanged { tab_id: TabId, count: u64 },
     NewTabRequested { url: String, incognito: bool, activate: bool },
     CopyToClipboard { text: String },
-    DownloadStarted { download_key: u32, url: String, suggested_name: String, total_bytes: i64 },
+    DownloadStarted { download_key: u32, url: String, suggested_name: String, file_path: String, mime_type: String, total_bytes: i64 },
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
 }
@@ -807,17 +807,21 @@ setTimeout(check,500);
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "download".to_string());
                 let full_path = self.shared.download_dir.join(&name);
+                let file_path = full_path.display().to_string();
                 let url = CefString::from(&item.url()).to_string();
+                let mime_type = CefString::from(&item.mime_type()).to_string();
 
                 let _ = self.shared.tx.send(BrowserEvent::DownloadStarted {
                     download_key: item.id(),
                     url,
                     suggested_name: name,
+                    file_path: file_path.clone(),
+                    mime_type,
                     total_bytes: item.total_bytes(),
                 });
 
                 if let Some(cb) = callback {
-                    let path_str = CefString::from(full_path.to_string_lossy().as_ref());
+                    let path_str = CefString::from(file_path.as_str());
                     cb.cont(Some(&path_str), 0);
                 }
                 1
