@@ -457,7 +457,8 @@ mod backend {
                     inject_youtube_shorts_blocker(frame.as_deref_mut(), true);
                 }
                 if self.shared.force_dark_web {
-                    inject_qr_dark_fix(frame);
+                    inject_qr_dark_fix(frame.as_deref_mut());
+                    inject_force_dark_bg_fix(frame);
                 }
             }
 
@@ -471,6 +472,7 @@ mod backend {
                 inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
                 if self.shared.force_dark_web {
                     inject_qr_dark_fix(frame.as_deref_mut());
+                    inject_force_dark_bg_fix(frame.as_deref_mut());
                 }
                 inject_youtube_shorts_blocker(
                     frame.as_deref_mut(),
@@ -613,6 +615,37 @@ canvas[aria-label*="Scan" i],canvas[aria-label*="Escane" i]{
 })();"#;
         let code = CefString::from(QR_FIX_JS);
         let script_url = CefString::from("klyro://qr-dark-fix");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
+    }
+
+    /// Remove texturas/imagens de fundo claras em portais legados (SIGAA, SIPAC, SIGRH etc.)
+    /// que o `WebContentsForceDark` preserva como imagem, eliminando as bordas brancas laterais.
+    fn inject_force_dark_bg_fix(frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        let url = CefString::from(&frame.url()).to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        const DARK_BG_FIX_JS: &str = r#"(()=>{
+const id='klyro-dark-bg-fix';
+if(document.getElementById(id))return;
+const isSig=/(^|\.)(sigaa|sipac|sigrh|sigadmin|sigpp)\./i.test(location.hostname);
+if(!isSig)return;
+const s=document.createElement('style');
+s.id=id;
+s.textContent=`
+html,body{
+  background-image:none!important;
+  background-color:#ffffff!important;
+}
+#container,#container-popup,#baseLayout,#corpo{
+  background-image:none!important;
+}
+`;
+(document.head||document.documentElement).appendChild(s);
+})();"#;
+        let code = CefString::from(DARK_BG_FIX_JS);
+        let script_url = CefString::from("klyro://dark-bg-fix");
         frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
