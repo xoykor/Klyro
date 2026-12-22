@@ -3,13 +3,14 @@ use gtk::{gdk, glib};
 use klyro_core::{KlyroTheme, ThemeBgLayer};
 use std::cell::Cell;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 const MAX_FRAMES: usize = 120;
 const MAX_CANVAS_PIXELS: u64 = 1_500_000;
+const MAX_PNG_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 struct DecodedFrame {
     texture: gdk::MemoryTexture,
@@ -22,28 +23,40 @@ struct DecodedLayer {
     is_animated: bool,
 }
 
-/// Verifica rapidamente se um arquivo PNG contém chunk `acTL` (APNG animado).
+/// Verifica rapidamente se um arquivo PNG contém chunk `acTL` (APNG animado) via leitura streaming.
 pub fn is_apng(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(mut file) = File::open(path) else {
         return false;
     };
-    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 8 || meta.len() > MAX_PNG_FILE_BYTES {
         return false;
     }
-    let mut pos = 8usize;
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let ctype = &bytes[pos + 4..pos + 8];
+    let mut sig = [0u8; 8];
+    if file.read_exact(&mut sig).is_err() || &sig != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    for _ in 0..256 {
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as i64;
+        let ctype = &hdr[4..8];
         if ctype == b"acTL" {
             return true;
         }
-        if ctype == b"IEND" {
+        if ctype == b"IEND" || ctype == b"IDAT" {
+            // Na spec APNG, `acTL` sempre aparece antes do primeiro `IDAT`.
             break;
         }
-        match pos.checked_add(12).and_then(|v| v.checked_add(len)) {
-            Some(next) => pos = next,
-            None => break,
+        let Some(skip) = len.checked_add(4) else {
+            break;
+        };
+        if file.seek(SeekFrom::Current(skip)).is_err() {
+            break;
         }
     }
     false
@@ -56,6 +69,10 @@ pub fn theme_has_animation(theme: &KlyroTheme) -> bool {
 
 fn decode_png_layer(layer: &ThemeBgLayer) -> Option<DecodedLayer> {
     let file = File::open(&layer.path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PNG_FILE_BYTES {
+        return None;
+    }
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;

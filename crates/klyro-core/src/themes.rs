@@ -838,22 +838,42 @@ pub fn install_theme_from_archive(
 }
 
 /// Lista todos os temas instalados em `~/.config/klyro/themes/`.
+/// Remove qualquer caminho de imagem que escape da pasta do próprio tema (proteção contra symlink/path traversal).
 pub fn list_installed_themes(themes_dir: &Path) -> Vec<KlyroTheme> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(themes_dir) else {
         return out;
     };
     for entry in entries.flatten() {
-        let toml_path = entry.path().join("theme.toml");
+        let dir = entry.path();
+        let toml_path = dir.join("theme.toml");
         if toml_path.is_file()
             && let Ok(raw) = fs::read_to_string(&toml_path)
-            && let Ok(theme) = toml::from_str::<KlyroTheme>(&raw)
+            && let Ok(mut theme) = toml::from_str::<KlyroTheme>(&raw)
         {
+            sanitize_theme_paths(&dir, &mut theme);
             out.push(theme);
         }
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
+}
+
+fn sanitize_theme_paths(theme_dir: &Path, theme: &mut KlyroTheme) {
+    let Ok(canon_dir) = fs::canonicalize(theme_dir) else {
+        theme.frame_image = None;
+        theme.bg_layers.clear();
+        return;
+    };
+    let is_inside = |p: &Path| -> bool {
+        fs::canonicalize(p)
+            .map(|c| c.starts_with(&canon_dir) && c.is_file())
+            .unwrap_or(false)
+    };
+    if theme.frame_image.as_deref().is_some_and(|p| !is_inside(p)) {
+        theme.frame_image = None;
+    }
+    theme.bg_layers.retain(|l| is_inside(&l.path));
 }
 
 /// Carrega um tema pelo ID (procura nos integrados e nos instalados).
@@ -882,9 +902,12 @@ pub fn delete_installed_theme(themes_dir: &Path, id: &str) -> Result<bool> {
 
 fn escape_css_uri(path: &Path) -> String {
     format!("file://{}", path.display())
+        .replace('\\', "%5C")
         .replace('\'', "%27")
+        .replace('"', "%22")
         .replace(')', "%29")
         .replace(' ', "%20")
+        .replace(['\n', '\r'], "")
 }
 
 /// Gera overrides CSS GTK4/libadwaita fiéis aos temas do Firefox e Chrome
@@ -1144,5 +1167,37 @@ mod tests {
         assert!(css.contains("rgba(30, 185, 27, 0.980)"));
         assert!(css.contains("border-bottom-color: transparent;"));
         assert!(!css.contains("linear-gradient"));
+    }
+
+    #[test]
+    fn rejects_theme_layer_paths_outside_theme_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let theme_dir = base.path().join("evil-theme");
+        fs::create_dir_all(&theme_dir).unwrap();
+        let outside = base.path().join("secret.png");
+        fs::write(&outside, b"\x89PNG\r\n\x1a\n").unwrap();
+        let inside = theme_dir.join("ok.png");
+        fs::write(&inside, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut theme = KlyroTheme {
+            frame_image: Some(outside.clone()),
+            bg_layers: vec![
+                ThemeBgLayer {
+                    path: outside,
+                    position: "right top".into(),
+                    repeat: "no-repeat".into(),
+                },
+                ThemeBgLayer {
+                    path: inside.clone(),
+                    position: "left top".into(),
+                    repeat: "no-repeat".into(),
+                },
+            ],
+            ..KlyroTheme::builtins().into_iter().next().unwrap()
+        };
+        sanitize_theme_paths(&theme_dir, &mut theme);
+        assert!(theme.frame_image.is_none());
+        assert_eq!(theme.bg_layers.len(), 1);
+        assert_eq!(theme.bg_layers[0].path, inside);
     }
 }

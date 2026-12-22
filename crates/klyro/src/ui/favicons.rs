@@ -10,7 +10,82 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT: usize = 4;
+const MAX_CACHE_ENTRIES: usize = 256;
 const FAIL_TTL: Duration = Duration::from_secs(300);
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+                // CGNAT 100.64.0.0/10
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                // 0.0.0.0/8
+                || o[0] == 0)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// Valida que a URL do favicon aponta apenas para HTTP(S) público (bloqueia SSRF para loopback/LAN/metadata).
+fn is_safe_public_favicon_url(raw: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let Ok(addrs) = (host_lower.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    saw_any
+}
 
 /// Cache em memória + disco para ícones reais dos sites (favicons) sem travar a UI.
 pub struct FaviconCache {
@@ -111,11 +186,28 @@ impl FaviconCache {
 
             let cfg = ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(4)))
+                .max_redirects(0)
                 .build();
             let agent = ureq::Agent::new_with_config(cfg);
 
             let try_fetch = |url: &str| -> Option<Vec<u8>> {
+                if !is_safe_public_favicon_url(url) {
+                    return None;
+                }
                 let resp = agent.get(url).header("User-Agent", "Klyro/0.1").call().ok()?;
+                if let Some(ct) = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let ct_l = ct.to_ascii_lowercase();
+                    if ct_l.starts_with("text/")
+                        || ct_l.contains("json")
+                        || ct_l.contains("xml") && !ct_l.contains("svg")
+                    {
+                        return None;
+                    }
+                }
                 let mut buf = Vec::new();
                 resp.into_body()
                     .into_reader()
@@ -154,6 +246,9 @@ impl FaviconCache {
             self.in_flight.remove(&host_key);
             match data_opt.and_then(|b| Self::decode_texture(&b)) {
                 Some(tex) => {
+                    if self.textures.len() >= MAX_CACHE_ENTRIES {
+                        self.textures.clear();
+                    }
                     self.failed.remove(&download_url);
                     self.textures.insert(host_key, tex);
                     updated = true;

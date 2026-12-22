@@ -97,7 +97,65 @@ mod backend {
 
     fn is_safe_popup_url(url: &str) -> bool {
         let lower = url.trim().to_ascii_lowercase();
-        !lower.is_empty() && !lower.starts_with("javascript:") && !lower.starts_with("vbscript:")
+        lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower == "about:blank"
+            || lower.starts_with("blob:http://")
+            || lower.starts_with("blob:https://")
+    }
+
+    fn is_dangerous_download(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let Some(ext) = std::path::Path::new(&lower)
+            .extension()
+            .and_then(|e| e.to_str())
+        else {
+            return false;
+        };
+        matches!(
+            ext,
+            "sh" | "bash"
+                | "zsh"
+                | "run"
+                | "appimage"
+                | "bin"
+                | "elf"
+                | "desktop"
+                | "py"
+                | "pl"
+                | "rb"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "vbs"
+                | "jar"
+                | "scr"
+                | "pif"
+                | "hta"
+                | "com"
+                | "dll"
+                | "so"
+        )
+    }
+
+    fn generate_audio_token() -> String {
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::process::id().hash(&mut h);
+        std::time::SystemTime::now().hash(&mut h);
+        format!("{:016x}", h.finish())
     }
 
     fn is_youtube_host(host: &str) -> bool {
@@ -150,7 +208,13 @@ mod backend {
                 return (numbered, candidate);
             }
         }
-        (clean, download_dir.join("download"))
+        let suffix = &generate_audio_token()[..8];
+        let unique = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}-{suffix}.{e}"),
+            _ => format!("{stem}-{suffix}"),
+        };
+        let final_path = download_dir.join(&unique);
+        (unique, final_path)
     }
 
     fn prompt_perm_names(mask: u32) -> Vec<String> {
@@ -1007,6 +1071,32 @@ setTimeout(check,500);
         }
 
         impl RequestHandler {
+            fn on_before_browse(
+                &self,
+                _browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                request: Option<&mut Request>,
+                _user_gesture: ::std::os::raw::c_int,
+                _is_redirect: ::std::os::raw::c_int,
+            ) -> ::std::os::raw::c_int {
+                let Some(req) = request else { return 0 };
+                let target = CefString::from(&req.url()).to_string().trim().to_ascii_lowercase();
+                let current = frame
+                    .map(|f| CefString::from(&f.url()).to_string().trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let from_web = current.starts_with("http://") || current.starts_with("https://");
+                if from_web
+                    && (target.starts_with("file://")
+                        || target.starts_with("klyro://")
+                        || target.starts_with("chrome://")
+                        || target.starts_with("devtools://"))
+                {
+                    tracing::warn!("Bloqueada navegação web -> esquema privilegiado: {target}");
+                    return 1;
+                }
+                0
+            }
+
             fn on_open_urlfrom_tab(
                 &self,
                 _browser: Option<&mut Browser>,
@@ -1084,6 +1174,7 @@ setTimeout(check,500);
                 let file_path = full_path.display().to_string();
                 let url = CefString::from(&item.url()).to_string();
                 let mime_type = CefString::from(&item.mime_type()).to_string();
+                let ask_user = i32::from(is_dangerous_download(&name));
 
                 let _ = self.shared.tx.send(BrowserEvent::DownloadStarted {
                     download_key: item.id(),
@@ -1096,7 +1187,7 @@ setTimeout(check,500);
 
                 if let Some(cb) = callback {
                     let path_str = CefString::from(file_path.as_str());
-                    cb.cont(Some(&path_str), 0);
+                    cb.cont(Some(&path_str), ask_user);
                 }
                 1
             }
@@ -1714,13 +1805,7 @@ setTimeout(check,500);
                 ..Default::default()
             };
 
-            let audio_token = format!("{:016x}", {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                tab_id.hash(&mut h);
-                std::time::SystemTime::now().hash(&mut h);
-                h.finish()
-            });
+            let audio_token = generate_audio_token();
 
             let shared = TabShared {
                 tab_id,

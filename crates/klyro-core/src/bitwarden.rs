@@ -343,29 +343,54 @@ pub fn bitwarden_list(query: &str) -> Result<Vec<BitwardenEntry>> {
         .collect())
 }
 
-/// Lista logins cujo host/origem em `uris` combine com `page_url` (proteção anti-phishing).
-/// Para URLs sem host (`about:blank`, `file://`, `klyro://`), retorna lista vazia.
+/// Lista logins cujo host/origem em `uris` combine estritamente com `page_url` (proteção anti-phishing).
+/// Não faz downgrade HTTPS→HTTP nem casa por substring solta no nome do item.
+/// Para URLs sem origem válida (`about:blank`, `file://`, `klyro://`), retorna lista vazia.
 pub fn bitwarden_list_for_url(page_url: &str) -> Result<Vec<BitwardenEntry>> {
-    let Some(host) = extract_host(page_url) else {
+    let Some(page_origin) = extract_origin(page_url) else {
         return Ok(Vec::new());
     };
-    let target = host.strip_prefix("www.").unwrap_or(&host).to_string();
     let entries = bitwarden_list("")?;
-    Ok(entries
+    Ok(filter_entries_for_origin(entries, &page_origin))
+}
+
+fn filter_entries_for_origin(entries: Vec<BitwardenEntry>, page_origin: &str) -> Vec<BitwardenEntry> {
+    let Ok(page_parsed) = url::Url::parse(page_origin) else {
+        return Vec::new();
+    };
+    let page_scheme = page_parsed.scheme().to_ascii_lowercase();
+    let Some(page_host) = page_parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return Vec::new();
+    };
+    let page_host_norm = page_host.strip_prefix("www.").unwrap_or(&page_host);
+    let page_port = page_parsed.port_or_known_default();
+
+    entries
         .into_iter()
         .filter(|e| {
-            if !e.uris.is_empty() {
-                e.uris.iter().any(|u| {
-                    extract_host(u).is_some_and(|uh| {
-                        let uh_norm = uh.strip_prefix("www.").unwrap_or(&uh);
-                        uh_norm == target || uh_norm.ends_with(&format!(".{target}"))
-                    })
-                })
-            } else {
-                e.name.to_ascii_lowercase().contains(&target)
-            }
+            e.uris.iter().any(|u| {
+                let Ok(uri_parsed) = url::Url::parse(u.trim()) else {
+                    return false;
+                };
+                let uri_scheme = uri_parsed.scheme().to_ascii_lowercase();
+                // Nunca sugere credencial salva em HTTPS quando a página atual é HTTP.
+                if uri_scheme == "https" && page_scheme != "https" {
+                    return false;
+                }
+                if uri_scheme != "http" && uri_scheme != "https" {
+                    return false;
+                }
+                if uri_parsed.port_or_known_default() != page_port && uri_scheme == page_scheme {
+                    return false;
+                }
+                let Some(uri_host) = uri_parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+                    return false;
+                };
+                let uri_host_norm = uri_host.strip_prefix("www.").unwrap_or(&uri_host);
+                uri_host_norm == page_host_norm
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// Busca a senha de uma entrada específica sob demanda (evita manter senhas residentes na RAM).
@@ -707,5 +732,37 @@ mod tests {
     fn extracts_site_filter_from_url() {
         assert_eq!(filter_query_for_url("https://www.youtube.com/watch?v=1"), "youtube.com");
         assert_eq!(filter_query_for_url("about:blank"), "");
+    }
+
+    #[test]
+    fn strict_origin_filter_blocks_downgrade_and_name_substring() {
+        let entries = vec![
+            BitwardenEntry {
+                id: "1".into(),
+                name: "GitHub".into(),
+                username: "u".into(),
+                folder: String::new(),
+                uris: vec!["https://github.com/login".into()],
+            },
+            BitwardenEntry {
+                id: "2".into(),
+                name: "github.com backup sem uri".into(),
+                username: "u2".into(),
+                folder: String::new(),
+                uris: Vec::new(),
+            },
+            BitwardenEntry {
+                id: "3".into(),
+                name: "Admin".into(),
+                username: "u3".into(),
+                folder: String::new(),
+                uris: vec!["https://admin.github.com".into()],
+            },
+        ];
+        let matched = filter_entries_for_origin(entries.clone(), "https://github.com");
+        assert_eq!(matched.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["1"]);
+        // Não permite downgrade de HTTPS para HTTP.
+        let downgrade = filter_entries_for_origin(entries, "http://github.com");
+        assert!(downgrade.is_empty());
     }
 }

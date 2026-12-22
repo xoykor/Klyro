@@ -17,29 +17,66 @@ pub struct AmoThemeSummary {
     pub summary: String,
 }
 
+fn is_trusted_store_url(raw: &str, allowed_suffixes: &[&str]) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    allowed_suffixes
+        .iter()
+        .any(|sfx| host == *sfx || host.ends_with(&format!(".{sfx}")))
+}
+
 fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
         .user_agent("KlyroBrowser/0.1 (+https://github.com/xoykor/Klyro)")
         .build();
     config.into()
 }
 
-fn download_limited(url: &str) -> Result<Vec<u8>> {
-    let mut resp = agent()
-        .get(url)
-        .call()
-        .with_context(|| format!("Falha ao baixar {url}"))?;
-    let mut out = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_ARCHIVE_BYTES as u64 + 1)
-        .read_to_end(&mut out)
-        .context("Falha ao ler pacote de tema")?;
-    if out.len() > MAX_ARCHIVE_BYTES {
-        bail!("Pacote de tema excede o limite de 16 MB.");
+fn download_limited(url: &str, allowed_suffixes: &[&str]) -> Result<Vec<u8>> {
+    let mut current = url.to_string();
+    for _ in 0..=4 {
+        if !is_trusted_store_url(&current, allowed_suffixes) {
+            bail!("Download bloqueado: URL de tema não confiável ({current}).");
+        }
+        let mut resp = agent()
+            .get(&current)
+            .call()
+            .with_context(|| format!("Falha ao baixar {current}"))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| anyhow::anyhow!("Redirecionamento sem cabeçalho Location."))?;
+            let next = url::Url::parse(&current)?.join(loc)?.to_string();
+            current = next;
+            continue;
+        }
+        if status >= 400 {
+            bail!("Servidor retornou HTTP {status} ao baixar tema.");
+        }
+        let mut out = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_ARCHIVE_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .context("Falha ao ler pacote de tema")?;
+        if out.len() > MAX_ARCHIVE_BYTES {
+            bail!("Pacote de tema excede o limite de 16 MB.");
+        }
+        return Ok(out);
     }
-    Ok(out)
+    bail!("Muitos redirecionamentos ao baixar tema.");
 }
 
 /// Busca temas estáticos públicos na loja do Firefox (AMO API v5).
@@ -117,7 +154,10 @@ pub fn install_from_store(themes_dir: &Path, input: &str) -> Result<KlyroTheme> 
     }
     if let Some(ext_id) = parse_chrome_id_or_url(trimmed) {
         let dl_url = chrome_crx_download_url(&ext_id);
-        let bytes = download_limited(&dl_url)?;
+        let bytes = download_limited(
+            &dl_url,
+            &["clients2.google.com", "googleusercontent.com", "gvt1.com"],
+        )?;
         return install_theme_from_archive(
             themes_dir,
             &bytes,
@@ -156,7 +196,7 @@ pub fn install_from_store(themes_dir: &Path, input: &str) -> Result<KlyroTheme> 
             .and_then(serde_json::Value::as_str)
             .unwrap_or(trimmed)
             .to_string();
-        let bytes = download_limited(xpi_url)?;
+        let bytes = download_limited(xpi_url, &["mozilla.org", "mozilla.net"])?;
         return install_theme_from_archive(
             themes_dir,
             &bytes,
