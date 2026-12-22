@@ -682,14 +682,16 @@ pub fn build_window(
 
                 window.set_title(Some(&format!("{} — Klyro", tab.display_title())));
                 if !url_focused.get() && !entry_has_focus(&url_entry) {
-                    suppress_ac.set(true);
                     let display_url = if tab.url == "about:blank" {
                         ""
                     } else {
                         tab.url.as_str()
                     };
-                    url_entry.set_text(display_url);
-                    suppress_ac.set(false);
+                    if url_entry.text().as_str() != display_url {
+                        suppress_ac.set(true);
+                        url_entry.set_text(display_url);
+                        suppress_ac.set(false);
+                    }
                 }
                 if tab.incognito {
                     url_box.add_css_class("incognito");
@@ -784,6 +786,20 @@ pub fn build_window(
             url_entry.grab_focus();
             if select_all {
                 url_entry.select_region(0, -1);
+            }
+        })
+    };
+
+    let release_url_bar_focus: Rc<dyn Fn()> = {
+        let window = window.clone();
+        let url_entry = url_entry.clone();
+        let url_focused = url_focused.clone();
+        let ac_popover = ac_popover.clone();
+        Rc::new(move || {
+            url_focused.set(false);
+            ac_popover.popdown();
+            if entry_has_focus(&url_entry) {
+                gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
             }
         })
     };
@@ -930,6 +946,7 @@ pub fn build_window(
         let refresh_viewport_info = refresh_viewport_info.clone();
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
         let grab_url = grab_url_bar_focus.clone();
+        let release_url = release_url_bar_focus.clone();
         let close_tab_fn = close_tab_with_freeze.clone();
         let known_tabs = known_tabs.clone();
         let bg_pulse_tabs = bg_pulse_tabs.clone();
@@ -1103,6 +1120,7 @@ pub fn build_window(
                     let host_sel = cef_host.clone();
                     let vp_sel = vp_rebuild.clone();
                     let ref_sel = rebuild_tabs_ref.clone();
+                    let release_sel = release_url.clone();
                     btn.connect_clicked(move |_| {
                         let url_opt = {
                             let mut st = state_sel.borrow_mut();
@@ -1117,6 +1135,7 @@ pub fn build_window(
                                 host.set_active_tab(tab_id);
                                 host.release_focus_to_gtk(xid);
                             } else {
+                                release_sel();
                                 host.ensure_browser(tab_id, &url, incog, xid);
                                 host.set_active_tab(tab_id);
                                 host.focus_browser(tab_id);
@@ -1237,6 +1256,7 @@ pub fn build_window(
                     let host_sel = cef_host.clone();
                     let vp_sel = vp_rebuild.clone();
                     let ref_sel = rebuild_tabs_ref.clone();
+                    let release_sel = release_url.clone();
                     select_btn.connect_clicked(move |_| {
                         let url_opt = {
                             let mut st = state_sel.borrow_mut();
@@ -1251,6 +1271,7 @@ pub fn build_window(
                                 host.set_active_tab(tab_id);
                                 host.release_focus_to_gtk(xid);
                             } else {
+                                release_sel();
                                 host.ensure_browser(tab_id, &url, incog, xid);
                                 host.set_active_tab(tab_id);
                                 host.focus_browser(tab_id);
@@ -1395,8 +1416,10 @@ pub fn build_window(
         let viewport = viewport.clone();
         let rebuild_tabs = rebuild_tabs.clone();
         let ac_popover = ac_popover.clone();
+        let release_url = release_url_bar_focus.clone();
         let settings_refresh = settings_tab_view.refresh_all.clone();
         Rc::new(move |raw: String| {
+            release_url();
             ac_popover.popdown();
             let (tab_id, resolved, incognito) = {
                 let mut st = state.borrow_mut();
@@ -2325,6 +2348,7 @@ pub fn build_window(
         let favicons = favicons.clone();
         let ac_pending_icons = ac_pending_icons.clone();
         let bg_pulse_tabs = bg_pulse_tabs.clone();
+        let release_url_pump = release_url_bar_focus.clone();
         let last_rect = Rc::new(RefCell::new((0i32, 0i32, 0i32, 0i32)));
         let win_w = window.clone();
         let cs_pump = content_stack.clone();
@@ -2552,6 +2576,9 @@ pub fn build_window(
                         if let Ok(vault) = state.borrow_mut().ensure_vault() {
                             let _ = vault.upsert(&origin, &username, &password, "");
                         }
+                    }
+                    BrowserEvent::BrowserFocused => {
+                        release_url_pump();
                     }
                 }
             }

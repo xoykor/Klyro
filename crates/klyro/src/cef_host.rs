@@ -18,6 +18,7 @@ pub enum BrowserEvent {
     DownloadStarted { download_key: u32, url: String, suggested_name: String, file_path: String, mime_type: String, total_bytes: i64 },
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
+    BrowserFocused,
 }
 
 /// Estado resumido do motor de renderização para exibição na UI.
@@ -1114,12 +1115,14 @@ setTimeout(check,500);
                             x11::set_input_focus(get_xdisplay().cast(), xid);
                         }
                     }
+                    let _ = self.shared.tx.send(BrowserEvent::BrowserFocused);
                 }
                 0
             }
 
             fn on_got_focus(&self, _browser: Option<&mut Browser>) {
                 self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
+                let _ = self.shared.tx.send(BrowserEvent::BrowserFocused);
             }
         }
     }
