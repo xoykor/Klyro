@@ -27,6 +27,22 @@ fn cli_arg_to_gfile(arg: &str) -> gtk::gio::File {
     }
 }
 
+struct SafeLogWriter;
+
+impl std::io::Write for SafeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::write_all(&mut stderr, buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut stderr = std::io::stderr().lock();
+        let _ = std::io::Write::flush(&mut stderr);
+        Ok(())
+    }
+}
+
 fn main() {
     // Subprocesso isolado para ler logins.json/key4.db via libnss3.so sem tocar no TrustStoreNSS do CEF.
     let mut raw_args = std::env::args().skip(1);
@@ -45,7 +61,10 @@ fn main() {
 
     let is_cef_subprocess = std::env::args().any(|a| a.starts_with("--type="));
 
+    // Ignora erros EIO/BrokenPipe em stdout/stderr (ex.: terminal fechado ou reinício do host)
+    // para que logs nunca derrubem o navegador com SIGABRT.
     tracing_subscriber::fmt()
+        .with_writer(|| SafeLogWriter)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
