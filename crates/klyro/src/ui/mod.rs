@@ -334,6 +334,7 @@ pub fn build_window(
         Rc::new(RefCell::new(HashMap::new()));
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.add_css_class("klyro-chrome-root");
 
     // ==================== Barra de Título / Toolbar ====================
     let header = adw::HeaderBar::builder()
