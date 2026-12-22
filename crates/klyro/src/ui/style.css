@@ -124,13 +124,17 @@
 }
 
 .klyro-tab-row.hibernated {
-    opacity: 0.65;
+    opacity: 0.62;
+    transition: opacity 120ms ease;
+}
+
+.klyro-tab-row.hibernated:hover {
+    opacity: 0.92;
 }
 
 .klyro-favicon.hibernated,
 .klyro-tab-badge.hibernated {
-    filter: grayscale(100%);
-    opacity: 0.48;
+    opacity: 1;
 }
 
 .klyro-tab-row.incognito.active {
@@ -253,7 +257,12 @@
 }
 
 .klyro-rail-tab.hibernated {
-    opacity: 0.55;
+    opacity: 0.62;
+    transition: opacity 120ms ease;
+}
+
+.klyro-rail-tab.hibernated:hover {
+    opacity: 0.92;
 }
 
 .klyro-tab-title {
