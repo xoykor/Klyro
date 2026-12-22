@@ -444,14 +444,20 @@ pub fn build_window(
     zoom_btn.set_visible(false);
     zoom_btn.set_margin_end(4);
 
+    let header_downloads_btn = gtk::Button::from_icon_name("folder-download-symbolic");
+    header_downloads_btn.add_css_class("flat");
+    header_downloads_btn.add_css_class("klyro-nav-btn");
+    header_downloads_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
+
     let adblock_pill = gtk::Label::new(Some("0 blq"));
     adblock_pill.add_css_class("klyro-status-pill");
-    adblock_pill.set_tooltip_text(Some("Requisições bloqueadas nesta sessão pelo adblock-rust"));
+    adblock_pill.set_tooltip_text(Some("Requisições bloqueadas nesta aba pelo adblock-rust"));
     adblock_pill.set_margin_end(4);
 
     header.pack_end(&devtools_btn);
     header.pack_end(&adblock_pill);
     header.pack_end(&zoom_btn);
+    header.pack_end(&header_downloads_btn);
     root.append(&header);
 
     // ==================== Corpo Principal: Sidebar Retrátil | Viewport CEF ====================
@@ -2253,6 +2259,12 @@ pub fn build_window(
         let open_int = open_internal_tab.clone();
         library_btn.connect_clicked(move |_| {
             open_int("history");
+        });
+    }
+    {
+        let open_int = open_internal_tab.clone();
+        header_downloads_btn.connect_clicked(move |_| {
+            open_int("downloads");
         });
     }
     {
