@@ -52,17 +52,14 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
     }
 
     if cfg.hardware_video_decode {
-        enabled_features.push("VaapiVideoDecodeLinuxGL");
+        // Sem `VaapiIgnoreDriverChecks`/`VaapiVideoDecodeLinuxGL` forçados:
+        // sob XWayland + Mesa 26.3 / CEF 158, forçar esses flags derruba o processo GPU (`exit_code=512`).
         enabled_features.push("VaapiVideoDecoder");
-        enabled_features.push("VaapiIgnoreDriverChecks");
-        enabled_features.push("AcceleratedVideoDecodeLinuxGL");
         switches.push(("enable-accelerated-video-decode".into(), None));
     }
 
     if cfg.gpu_rasterization {
         switches.push(("enable-gpu-rasterization".into(), None));
-        // `enable-zero-copy` causa tela preta/SurfaceSavedFrame vazio sob XWayland + AMD RDNA2 (CEF 158).
-        switches.push(("ignore-gpu-blocklist".into(), None));
     }
 
     if cfg.enable_quic {
