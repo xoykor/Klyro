@@ -440,6 +440,18 @@ impl TabManager {
     /// Retorna e marca como hibernadas todas as abas inativas há pelo menos `timeout`.
     /// Nunca hiberna a aba ativa, abas fixadas, abas anônimas ou abas reproduzindo áudio.
     pub fn collect_hibernations(&mut self, timeout: Duration) -> Vec<TabId> {
+        self.collect_hibernations_with_cap(timeout, None)
+    }
+
+    /// Retorna e marca como hibernadas as abas inativas há pelo menos `timeout`.
+    /// Se `max_warm_inactive` for `Some(cap)`, também hiberna abas elegíveis excedentes
+    /// (inativas há >= 60s), preservando as `cap` usadas mais recentemente em memória.
+    /// Nunca hiberna a aba ativa, fixadas, anônimas, com áudio ou páginas vazias/internas.
+    pub fn collect_hibernations_with_cap(
+        &mut self,
+        timeout: Duration,
+        max_warm_inactive: Option<usize>,
+    ) -> Vec<TabId> {
         let active = self.active_id;
         let mut hibernated_ids = Vec::new();
         for tab in &mut self.tabs {
@@ -447,6 +459,35 @@ impl TabManager {
                 tab.hibernated = true;
                 tab.is_loading = false;
                 hibernated_ids.push(tab.id);
+            }
+        }
+        if let Some(cap) = max_warm_inactive {
+            let min_idle = Duration::from_secs(60);
+            let mut candidates: Vec<(Instant, TabId)> = self
+                .tabs
+                .iter()
+                .filter(|t| {
+                    active != Some(t.id)
+                        && !t.pinned
+                        && !t.incognito
+                        && !t.is_audible
+                        && !t.hibernated
+                        && !t.url.is_empty()
+                        && t.url != "about:blank"
+                        && !t.url.starts_with("klyro://")
+                })
+                .map(|t| (t.last_active, t.id))
+                .collect();
+            // Mais recentes primeiro; tudo além de `cap` (e ocioso >= 60s) hiberna.
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            for (last_active, id) in candidates.into_iter().skip(cap) {
+                if last_active.elapsed() >= min_idle
+                    && let Some(tab) = self.get_mut(id)
+                {
+                    tab.hibernated = true;
+                    tab.is_loading = false;
+                    hibernated_ids.push(id);
+                }
             }
         }
         hibernated_ids
@@ -501,5 +542,25 @@ mod tests {
         let exported = mgr.export_session();
         assert_eq!(exported.len(), 1);
         assert_eq!(exported[0].url, "https://normal.test");
+    }
+
+    #[test]
+    fn cap_keeps_most_recent_background_tabs_warm() {
+        let mut mgr = TabManager::new();
+        let active = mgr.create_tab("https://active.test".into(), false, false, true);
+        let recent1 = mgr.create_tab("https://r1.test".into(), false, false, false);
+        let recent2 = mgr.create_tab("https://r2.test".into(), false, false, false);
+        let old1 = mgr.create_tab("https://old1.test".into(), false, false, false);
+        let blank = mgr.create_tab("about:blank".into(), false, false, false);
+
+        let now = Instant::now();
+        mgr.get_mut(active).unwrap().last_active = now;
+        mgr.get_mut(recent1).unwrap().last_active = now - Duration::from_secs(70);
+        mgr.get_mut(recent2).unwrap().last_active = now - Duration::from_secs(80);
+        mgr.get_mut(old1).unwrap().last_active = now - Duration::from_secs(120);
+        mgr.get_mut(blank).unwrap().last_active = now - Duration::from_secs(200);
+
+        let hib = mgr.collect_hibernations_with_cap(Duration::from_secs(600), Some(2));
+        assert_eq!(hib, vec![old1]);
     }
 }

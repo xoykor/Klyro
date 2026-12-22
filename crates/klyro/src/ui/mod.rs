@@ -2454,7 +2454,8 @@ pub fn build_window(
                     Vec::new()
                 } else {
                     let timeout = Duration::from_secs(st.config.hibernation_minutes.max(1) * 60);
-                    st.tabs.collect_hibernations(timeout)
+                    let warm_cap = st.config.low_ram_mode.then_some(2);
+                    st.tabs.collect_hibernations_with_cap(timeout, warm_cap)
                 }
             };
             if !hibernated.is_empty() {

@@ -19,10 +19,6 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         ("disable-sync".into(), None),
         ("disable-breakpad".into(), None),
         ("disable-crash-reporter".into(), None),
-        ("disable-features".into(), Some(
-            "Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication,FedCm,MediaEngagementBypassAutoplayPolicies"
-                .into(),
-        )),
         ("no-pings".into(), None),
         ("no-default-browser-check".into(), None),
         ("metrics-recording-only".into(), None),
@@ -33,8 +29,28 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         ),
     ];
 
+    let mut disabled_features = vec![
+        "Translate",
+        "OptimizationHints",
+        "MediaRouter",
+        "CalculateNativeWinOcclusion",
+        "InterestFeedContentSuggestions",
+        "AutofillServerCommunication",
+        "FedCm",
+        "MediaEngagementBypassAutoplayPolicies",
+        "SubresourceFilter",
+    ];
+
     // Recursos de vídeo e aceleração GPU.
-    let mut enabled_features = vec!["BackForwardCache"];
+    let mut enabled_features = Vec::new();
+    if cfg.low_ram_mode {
+        // Evita reter páginas antigas (DOM + V8 + imagens) e renderers ociosos na RAM.
+        disabled_features.push("BackForwardCache");
+        disabled_features.push("SpareRendererForSitePerProcess");
+    } else {
+        enabled_features.push("BackForwardCache");
+    }
+
     if cfg.hardware_video_decode {
         enabled_features.push("VaapiVideoDecodeLinuxGL");
         enabled_features.push("VaapiVideoDecoder");
@@ -59,17 +75,18 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
     }
 
     if cfg.low_ram_mode {
-        // Limita cache em disco/memória descontrolado e reduz pressão de GC.
+        // Compartilha renderer entre abas do mesmo site (ex.: várias abas do YouTube),
+        // limita renderers simultâneos e reduz caches em memória sem desligar JIT/GPU.
+        switches.push(("process-per-site".into(), None));
         switches.push(("disk-cache-size".into(), Some("268435456".into()))); // 256 MiB
-        switches.push(("media-cache-size".into(), Some("67108864".into()))); // 64 MiB
-        switches.push(("renderer-process-limit".into(), Some("6".into())));
+        switches.push(("media-cache-size".into(), Some("33554432".into()))); // 32 MiB
+        switches.push(("renderer-process-limit".into(), Some("3".into())));
     }
 
-    // Remove o flag desnecessário quando habilitado back-forward cache e vídeo por hardware.
-    switches.push((
-        "enable-features".into(),
-        Some(enabled_features.join(",")),
-    ));
+    switches.push(("disable-features".into(), Some(disabled_features.join(","))));
+    if !enabled_features.is_empty() {
+        switches.push(("enable-features".into(), Some(enabled_features.join(","))));
+    }
 
     // Garante que o cache de bytecode V8 permaneça ativo entre aberturas (essencial no power saver).
     switches.push(("v8-cache-options".into(), Some("code".into())));
