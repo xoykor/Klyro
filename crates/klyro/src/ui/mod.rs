@@ -474,13 +474,7 @@ pub fn build_window(
     header_downloads_btn.add_css_class("klyro-nav-btn");
     header_downloads_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
 
-    let adblock_pill = gtk::Label::new(Some("0 blq"));
-    adblock_pill.add_css_class("klyro-status-pill");
-    adblock_pill.set_tooltip_text(Some("Requisições bloqueadas nesta aba pelo adblock-rust"));
-    adblock_pill.set_margin_end(4);
-
     header.pack_end(&devtools_btn);
-    header.pack_end(&adblock_pill);
     header.pack_end(&zoom_btn);
     header.pack_end(&header_downloads_btn);
     root.append(&header);
@@ -759,7 +753,6 @@ pub fn build_window(
         let url_box = url_box.clone();
         let star_btn = star_btn.clone();
         let shield_btn = shield_btn.clone();
-        let adblock_pill = adblock_pill.clone();
         let suppress_ac = suppress_ac.clone();
         let url_focused = url_focused.clone();
         let content_stack = content_stack.clone();
@@ -779,14 +772,6 @@ pub fn build_window(
             if let Some(tab) = st.tabs.active_tab() {
                 let is_internal = is_internal_url(&tab.url);
                 let is_blank = tab.url.is_empty() || tab.url == "about:blank";
-
-                // Mostra contagem de bloqueios DA ABA ATUAL (e oculta em aba vazia/interna).
-                if is_blank || is_internal || !st.adblock.is_enabled() {
-                    adblock_pill.set_visible(false);
-                } else {
-                    adblock_pill.set_visible(true);
-                    adblock_pill.set_text(&format!("{} blq", tab.blocked_count));
-                }
 
                 back_btn.set_sensitive(!is_internal && !is_blank && tab.can_go_back);
                 fwd_btn.set_sensitive(!is_internal && !is_blank && tab.can_go_forward);
