@@ -507,6 +507,7 @@ mod backend {
                 if self.shared.block_youtube_shorts.load(Ordering::Relaxed) {
                     inject_youtube_shorts_blocker(frame.as_deref_mut(), true);
                 }
+                inject_youtube_pause_on_open(frame.as_deref_mut());
                 if self.shared.force_dark_web {
                     inject_qr_dark_fix(frame.as_deref_mut());
                     inject_force_dark_bg_fix(frame);
@@ -529,6 +530,7 @@ mod backend {
                     frame.as_deref_mut(),
                     self.shared.block_youtube_shorts.load(Ordering::Relaxed),
                 );
+                inject_youtube_pause_on_open(frame.as_deref_mut());
                 inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
                 inject_audio_observer(frame);
             }
@@ -587,6 +589,81 @@ yt-chip-cloud-chip-renderer:has(yt-formatted-string[title="Shorts"]){
         };
         let code = CefString::from(script.as_str());
         let script_url = CefString::from("klyro://yt-shorts-block");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
+    }
+
+    /// Garante que abas do YouTube abertas diretamente em `/watch`, `/live` ou `/shorts`
+    /// (novas abas, segundo plano, sessão restaurada ou aba acordada da hibernação)
+    /// comecem pausadas até uma interação explícita do usuário (clique esquerdo no
+    /// player/link ou tecla Espaço/K). Navegar dentro de uma aba já aberta e interagida
+    /// continua reproduzindo normalmente.
+    fn inject_youtube_pause_on_open(frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        if frame.is_main() == 0 {
+            return;
+        }
+        let url = CefString::from(&frame.url()).to_string();
+        let Some(host) = klyro_core::extract_host(&url) else {
+            return;
+        };
+        if !(host.ends_with("youtube.com") || host.ends_with("youtu.be")) {
+            return;
+        }
+        const YT_PAUSE_JS: &str = r#"(()=>{
+if(window.__klyroYtAutoPause)return;
+window.__klyroYtAutoPause=true;
+let unlocked=false;
+const isWatch=()=>{
+  const p=location.pathname||'';
+  return p.startsWith('/watch')||p.startsWith('/live')||p.startsWith('/shorts');
+};
+const pauseAll=()=>{
+  if(unlocked||!isWatch())return;
+  for(const v of document.querySelectorAll('video')){
+    if(!v.paused){try{v.pause();}catch(_){}}
+  }
+};
+const origPlay=HTMLMediaElement.prototype.play;
+HTMLMediaElement.prototype.play=function(){
+  if(!unlocked&&this instanceof HTMLVideoElement&&isWatch()){
+    try{this.pause();}catch(_){}
+    return Promise.reject(new DOMException('Paused by Klyro until user interaction','NotAllowedError'));
+  }
+  return origPlay.apply(this,arguments);
+};
+const unlockSelector='#movie_player,video,a[href],ytd-thumbnail,ytd-rich-item-renderer,yt-lockup-view-model,.ytp-play-button,.ytp-large-play-button';
+const onPointer=(e)=>{
+  if(!e.isTrusted)return;
+  if(e.type!=='touchstart'&&e.button!==0)return;
+  const t=e.target;
+  if(t&&typeof t.closest==='function'&&t.closest(unlockSelector)){
+    unlocked=true;
+  }
+};
+const onKey=(e)=>{
+  if(!e.isTrusted)return;
+  if(e.code!=='Space'&&e.code!=='KeyK')return;
+  const t=e.target;
+  if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable))return;
+  unlocked=true;
+};
+document.addEventListener('pointerdown',onPointer,true);
+document.addEventListener('touchstart',onPointer,true);
+document.addEventListener('click',onPointer,true);
+document.addEventListener('keydown',onKey,true);
+for(const ev of ['play','playing','loadeddata','canplay']){
+  document.addEventListener(ev,(e)=>{
+    if(!unlocked&&isWatch()&&e.target instanceof HTMLVideoElement&&!e.target.paused){
+      try{e.target.pause();}catch(_){}
+    }
+  },true);
+}
+pauseAll();
+const t=setInterval(()=>{if(unlocked){clearInterval(t);return;}pauseAll();},250);
+setTimeout(()=>clearInterval(t),15000);
+})();"#;
+        let code = CefString::from(YT_PAUSE_JS);
+        let script_url = CefString::from("klyro://yt-pause-on-open");
         frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 

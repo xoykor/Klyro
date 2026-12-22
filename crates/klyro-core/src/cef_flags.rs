@@ -20,7 +20,7 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         ("disable-breakpad".into(), None),
         ("disable-crash-reporter".into(), None),
         ("disable-features".into(), Some(
-            "Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication,FedCm"
+            "Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication,FedCm,MediaEngagementBypassAutoplayPolicies"
                 .into(),
         )),
         ("no-pings".into(), None),
