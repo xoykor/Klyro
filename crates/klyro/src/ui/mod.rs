@@ -301,6 +301,15 @@ pub struct ExternalOpenHandle {
 }
 
 /// Constrói a janela principal híbrida do Klyro (barra de título + autocomplete + favicons + menu contextual).
+fn format_video_speed(rate: f64) -> String {
+    let r = (rate.clamp(0.1, 6.0) * 100.0).round() / 100.0;
+    if (r * 10.0 - (r * 10.0).round()).abs() < 0.01 {
+        format!("{r:.1}×")
+    } else {
+        format!("{r:.2}×")
+    }
+}
+
 pub fn build_window(
     app: &adw::Application,
     app_state: AppState,
@@ -799,9 +808,10 @@ pub fn build_window(
                 } else {
                     speed_btn_ref.remove_css_class("klyro-nav-btn");
                     speed_btn_ref.add_css_class("klyro-status-pill");
-                    speed_btn_ref.set_label(&format!("{spd:.1}×"));
+                    speed_btn_ref.set_label(&format_video_speed(spd));
                     speed_btn_ref.set_tooltip_text(Some(&format!(
-                        "Velocidade do vídeo: {spd:.1}× — clique para ajustar (Ctrl+[ / Ctrl+])"
+                        "Velocidade do vídeo: {} — clique para ajustar (Ctrl+[ / Ctrl+])",
+                        format_video_speed(spd)
                     )));
                 }
 
@@ -2024,9 +2034,10 @@ pub fn build_window(
                 } else {
                     speed_btn.remove_css_class("klyro-nav-btn");
                     speed_btn.add_css_class("klyro-status-pill");
-                    speed_btn.set_label(&format!("{applied:.1}×"));
+                    speed_btn.set_label(&format_video_speed(applied));
                     speed_btn.set_tooltip_text(Some(&format!(
-                        "Velocidade do vídeo: {applied:.1}× — clique para ajustar (Ctrl+[ / Ctrl+])"
+                        "Velocidade do vídeo: {} — clique para ajustar (Ctrl+[ / Ctrl+])",
+                        format_video_speed(applied)
                     )));
                 }
             }
@@ -2062,13 +2073,13 @@ pub fn build_window(
             title_lbl.add_css_class("heading");
             title_lbl.set_xalign(0.0);
             title_lbl.set_hexpand(true);
-            let val_lbl = gtk::Label::new(Some(&format!("{current:.1}×")));
+            let val_lbl = gtk::Label::new(Some(&format_video_speed(current)));
             val_lbl.add_css_class("klyro-status-pill");
             top_row.append(&title_lbl);
             top_row.append(&val_lbl);
             box_root.append(&top_row);
 
-            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.1, 6.0, 0.1);
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.1, 6.0, 0.05);
             scale.set_draw_value(false);
             scale.set_hexpand(true);
             scale.set_value(current);
@@ -2111,10 +2122,10 @@ pub fn build_window(
                 if syncing_s.get() {
                     return;
                 }
-                let v = (sc.value().clamp(0.1, 6.0) * 10.0).round() / 10.0;
-                val_lbl_s.set_text(&format!("{v:.1}×"));
+                let v = (sc.value().clamp(0.1, 6.0) * 100.0).round() / 100.0;
+                val_lbl_s.set_text(&format_video_speed(v));
                 for (pv, pb) in &pbtns_s {
-                    if (v - pv).abs() < 0.05 {
+                    if (v - pv).abs() < 0.02 {
                         pb.add_css_class("suggested-action");
                     } else {
                         pb.remove_css_class("suggested-action");
@@ -2133,10 +2144,9 @@ pub fn build_window(
                     sy_p.set(true);
                     sc_p.set_value(val);
                     sy_p.set(false);
-                    let rounded = (val * 10.0).round() / 10.0;
-                    vl_p.set_text(&format!("{rounded:.1}×"));
+                    vl_p.set_text(&format_video_speed(val));
                     for (pv, b) in &all_p {
-                        if (val - pv).abs() < 0.05 {
+                        if (val - pv).abs() < 0.02 {
                             b.add_css_class("suggested-action");
                         } else {
                             b.remove_css_class("suggested-action");

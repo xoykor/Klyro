@@ -1017,26 +1017,26 @@ setTimeout(check,500);
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return;
         }
-        let r = (rate.clamp(0.1, 6.0) * 10.0).round() / 10.0;
+        let r = (rate.clamp(0.1, 6.0) * 100.0).round() / 100.0;
         let script = format!(
             r#"(()=>{{
-const rate={r:.1};
-window.__klyroSpeedRate=rate;
-const apply=(el)=>{{
-  if(!(el instanceof HTMLMediaElement))return;
+window.__klyroSpeedRate={r:.2};
+window.__klyroApplySpeed=(el)=>{{
+  const target=window.__klyroSpeedRate;
+  if(typeof target!=='number'||!(el instanceof HTMLMediaElement))return;
   try{{
-    if(Math.abs(el.playbackRate-rate)>0.001)el.playbackRate=rate;
+    if(Math.abs(el.playbackRate-target)>0.001)el.playbackRate=target;
     if('preservesPitch' in el)el.preservesPitch=true;
   }}catch(_){{}}
 }};
-for(const el of document.querySelectorAll('video,audio'))apply(el);
+for(const el of document.querySelectorAll('video,audio'))window.__klyroApplySpeed(el);
 if(!window.__klyroSpeedHooked){{
   window.__klyroSpeedHooked=true;
   for(const ev of ['play','playing','loadeddata','ratechange']){{
     document.addEventListener(ev,(e)=>{{
       const cur=window.__klyroSpeedRate;
       if(cur&&Math.abs(cur-1.0)>0.001&&e.target instanceof HTMLMediaElement){{
-        apply(e.target);
+        window.__klyroApplySpeed(e.target);
       }}
     }},true);
   }}
@@ -2183,7 +2183,7 @@ impl CefHost {
     /// Define a velocidade de reprodução de vídeos/áudios HTML5 da aba (`0.1` a `6.0`),
     /// aplicando imediatamente no frame principal e em todos os iframes carregados.
     pub fn set_video_speed(&self, tab_id: TabId, rate: f64) -> f64 {
-        let clamped = (rate.clamp(0.1, 6.0) * 10.0).round() / 10.0;
+        let clamped = (rate.clamp(0.1, 6.0) * 100.0).round() / 100.0;
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplFrame, sys};
