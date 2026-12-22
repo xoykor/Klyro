@@ -35,6 +35,31 @@ impl TabEntry {
         }
     }
 
+    /// Extrai o contador de notificações não lidas do início do título da aba
+    /// (ex.: `"(3) WhatsApp"` → `Some(3)`, `"(99+) WhatsApp"` → `Some(100)`).
+    pub fn unread_count(&self) -> Option<u32> {
+        let s = self.title.trim_start();
+        let rest = s.strip_prefix('(')?;
+        let close = rest.find(')')?;
+        let inner = rest[..close].trim();
+        let (num_str, has_plus) = match inner.strip_suffix('+') {
+            Some(n) => (n.trim(), true),
+            None => (inner, false),
+        };
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let val = num_str.parse::<u32>().ok()?;
+        if val == 0 {
+            return None;
+        }
+        if has_plus && val >= 99 {
+            Some(100)
+        } else {
+            Some(val)
+        }
+    }
+
     pub fn is_hibernation_eligible(&self, is_active: bool, timeout: Duration) -> bool {
         !is_active
             && !self.pinned
@@ -562,5 +587,30 @@ mod tests {
 
         let hib = mgr.collect_hibernations_with_cap(Duration::from_secs(600), Some(2));
         assert_eq!(hib, vec![old1]);
+    }
+
+    #[test]
+    fn extracts_unread_count_from_tab_title() {
+        let mut mgr = TabManager::new();
+        let id = mgr.create_tab("https://web.whatsapp.com/".into(), true, false, false);
+        let tab = mgr.get_mut(id).unwrap();
+
+        tab.title = "(3) WhatsApp".into();
+        assert_eq!(tab.unread_count(), Some(3));
+
+        tab.title = "(99+) WhatsApp".into();
+        assert_eq!(tab.unread_count(), Some(100));
+
+        tab.title = "(0) WhatsApp".into();
+        assert_eq!(tab.unread_count(), None);
+
+        tab.title = "WhatsApp".into();
+        assert_eq!(tab.unread_count(), None);
+
+        tab.title = "(Hibernada) YouTube".into();
+        assert_eq!(tab.unread_count(), None);
+
+        tab.title = "Video (2)".into();
+        assert_eq!(tab.unread_count(), None);
     }
 }

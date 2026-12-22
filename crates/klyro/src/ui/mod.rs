@@ -1276,6 +1276,23 @@ pub fn build_window(
                     }
                     overlay.add_overlay(&close_btn);
 
+                    // Badge numérico de notificações não lidas no canto superior direito (ex.: WhatsApp Web)
+                    if let Some(unread) = tab.unread_count() {
+                        let badge_text = if unread > 99 {
+                            "99+".to_string()
+                        } else {
+                            unread.to_string()
+                        };
+                        let badge = gtk::Label::new(Some(&badge_text));
+                        badge.add_css_class("klyro-unread-badge");
+                        badge.set_can_target(false);
+                        badge.set_halign(gtk::Align::End);
+                        badge.set_valign(gtk::Align::Start);
+                        badge.set_margin_end(2);
+                        badge.set_margin_top(2);
+                        overlay.add_overlay(&badge);
+                    }
+
                     // Botão de silenciar/reativar no canto inferior direito quando há áudio ou está mutada
                     if tab.is_audible || tab.muted {
                         let audio_icon = if tab.muted {
@@ -1356,6 +1373,19 @@ pub fn build_window(
                     title_lbl.set_xalign(0.0);
                     title_lbl.set_hexpand(true);
                     inner.append(&title_lbl);
+
+                    if let Some(unread) = tab.unread_count() {
+                        let badge_text = if unread > 99 {
+                            "99+".to_string()
+                        } else {
+                            unread.to_string()
+                        };
+                        let badge = gtk::Label::new(Some(&badge_text));
+                        badge.add_css_class("klyro-unread-badge");
+                        badge.add_css_class("expanded");
+                        badge.set_valign(gtk::Align::Center);
+                        inner.append(&badge);
+                    }
 
                     select_btn.set_child(Some(&inner));
 
