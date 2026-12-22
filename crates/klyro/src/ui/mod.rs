@@ -301,6 +301,16 @@ pub struct ExternalOpenHandle {
 }
 
 /// Constrói a janela principal híbrida do Klyro (barra de título + autocomplete + favicons + menu contextual).
+fn header_dl_badge_update(badge: &gtk::Label, count: usize) {
+    if count == 0 {
+        badge.set_visible(false);
+    } else {
+        let text = if count > 9 { "9+".to_string() } else { count.to_string() };
+        badge.set_text(&text);
+        badge.set_visible(true);
+    }
+}
+
 fn format_video_speed(rate: f64) -> String {
     let r = (rate.clamp(0.1, 6.0) * 100.0).round() / 100.0;
     if (r * 10.0 - (r * 10.0).round()).abs() < 0.01 {
@@ -357,6 +367,9 @@ pub fn build_window(
 
     let download_ids: Rc<RefCell<HashMap<u32, (i64, String, bool)>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    let dl_progress_map: Rc<RefCell<HashMap<u32, (i64, i64)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let dl_done_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
 
     let root_overlay = gtk::Overlay::new();
     root_overlay.add_css_class("klyro-chrome-root");
@@ -484,6 +497,28 @@ pub fn build_window(
     header_downloads_btn.add_css_class("klyro-nav-btn");
     header_downloads_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
 
+    let header_dl_bar = gtk::ProgressBar::new();
+    header_dl_bar.add_css_class("klyro-dl-progress");
+    header_dl_bar.set_can_target(false);
+    header_dl_bar.set_valign(gtk::Align::End);
+    header_dl_bar.set_halign(gtk::Align::Fill);
+    header_dl_bar.set_margin_start(4);
+    header_dl_bar.set_margin_end(4);
+    header_dl_bar.set_margin_bottom(2);
+    header_dl_bar.set_visible(false);
+
+    let header_dl_badge = gtk::Label::new(None);
+    header_dl_badge.add_css_class("klyro-dl-badge");
+    header_dl_badge.set_can_target(false);
+    header_dl_badge.set_halign(gtk::Align::End);
+    header_dl_badge.set_valign(gtk::Align::Start);
+    header_dl_badge.set_visible(false);
+
+    let header_dl_wrap = gtk::Overlay::new();
+    header_dl_wrap.set_child(Some(&header_downloads_btn));
+    header_dl_wrap.add_overlay(&header_dl_bar);
+    header_dl_wrap.add_overlay(&header_dl_badge);
+
     let speed_btn = gtk::Button::from_icon_name("media-seek-forward-symbolic");
     speed_btn.add_css_class("flat");
     speed_btn.add_css_class("klyro-nav-btn");
@@ -492,7 +527,7 @@ pub fn build_window(
     header.pack_end(&devtools_btn);
     header.pack_end(&zoom_btn);
     header.pack_end(&speed_btn);
-    header.pack_end(&header_downloads_btn);
+    header.pack_end(&header_dl_wrap);
     root.append(&header);
 
     // ==================== Corpo Principal: Sidebar Retrátil | Viewport CEF ====================
@@ -2750,6 +2785,12 @@ pub fn build_window(
         let rebuild = rebuild_tabs.clone();
         let refresh = refresh_viewport_info.clone();
         let download_ids = download_ids.clone();
+        let dl_prog_map = dl_progress_map.clone();
+        let dl_done_gen = dl_done_gen.clone();
+        let hdr_dl_btn = header_downloads_btn.clone();
+        let hdr_dl_bar = header_dl_bar.clone();
+        let hdr_dl_badge = header_dl_badge.clone();
+        let side_dl_btn = downloads_btn.clone();
         let open_ext_dl = open_external_url.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         let favicons = favicons.clone();
@@ -2965,6 +3006,28 @@ pub fn build_window(
                             download_ids
                                 .borrow_mut()
                                 .insert(download_key, (db_id, resolved_path, is_pdf));
+                            dl_prog_map
+                                .borrow_mut()
+                                .insert(download_key, (0, total_bytes.max(0)));
+                            let active_count = dl_prog_map.borrow().len();
+                            hdr_dl_btn.remove_css_class("klyro-dl-done");
+                            hdr_dl_btn.add_css_class("klyro-dl-active");
+                            hdr_dl_btn.add_css_class("klyro-dl-start");
+                            side_dl_btn.remove_css_class("klyro-dl-done");
+                            side_dl_btn.add_css_class("klyro-dl-active");
+                            header_dl_badge_update(&hdr_dl_badge, active_count);
+                            hdr_dl_bar.set_visible(true);
+                            hdr_dl_bar.pulse();
+                            hdr_dl_btn.set_tooltip_text(Some(&format!(
+                                "Baixando {active_count} arquivo(s)… (Ctrl+J)"
+                            )));
+                            let hdr_pop = hdr_dl_btn.clone();
+                            let shut_pop = shut_pump.clone();
+                            gtk::glib::timeout_add_local_once(Duration::from_millis(900), move || {
+                                if !shut_pop.get() {
+                                    hdr_pop.remove_css_class("klyro-dl-start");
+                                }
+                            });
                             refresh_dl();
                         }
                     }
@@ -2990,18 +3053,84 @@ pub fn build_window(
                                 total_bytes,
                                 status,
                             );
-                            if completed && !cancelled {
+                            if completed || cancelled {
                                 download_ids.borrow_mut().remove(&download_key);
-                                // Abre PDFs automaticamente em nova aba (funciona inclusive para
-                                // PDFs gerados via POST/attachment como histórico e declaração do SIGAA).
-                                if is_pdf {
+                                dl_prog_map.borrow_mut().remove(&download_key);
+                                if completed && !cancelled && is_pdf {
+                                    // Abre PDFs automaticamente em nova aba (funciona inclusive para
+                                    // PDFs gerados via POST/attachment como histórico e declaração do SIGAA).
                                     let uri = gtk::gio::File::for_path(&file_path).uri();
                                     let open_fn = open_ext_dl.clone();
                                     let uri_s = uri.to_string();
                                     gtk::glib::idle_add_local_once(move || open_fn(uri_s));
                                 }
-                            } else if cancelled {
-                                download_ids.borrow_mut().remove(&download_key);
+                            } else {
+                                dl_prog_map
+                                    .borrow_mut()
+                                    .insert(download_key, (received_bytes.max(0), total_bytes.max(0)));
+                            }
+
+                            let (active_count, got_sum, tot_sum, all_known) = {
+                                let m = dl_prog_map.borrow();
+                                let mut got = 0i64;
+                                let mut tot = 0i64;
+                                let mut known = !m.is_empty();
+                                for &(r, t) in m.values() {
+                                    got = got.saturating_add(r);
+                                    if t > 0 {
+                                        tot = tot.saturating_add(t);
+                                    } else {
+                                        known = false;
+                                    }
+                                }
+                                (m.len(), got, tot, known)
+                            };
+                            header_dl_badge_update(&hdr_dl_badge, active_count);
+                            if active_count > 0 {
+                                hdr_dl_btn.add_css_class("klyro-dl-active");
+                                side_dl_btn.add_css_class("klyro-dl-active");
+                                hdr_dl_bar.set_visible(true);
+                                if all_known && tot_sum > 0 {
+                                    let frac = (got_sum as f64 / tot_sum as f64).clamp(0.0, 1.0);
+                                    hdr_dl_bar.set_fraction(frac);
+                                    hdr_dl_btn.set_tooltip_text(Some(&format!(
+                                        "Baixando {active_count} arquivo(s) — {}% (Ctrl+J)",
+                                        (frac * 100.0).round() as u32
+                                    )));
+                                } else {
+                                    hdr_dl_bar.pulse();
+                                    hdr_dl_btn.set_tooltip_text(Some(&format!(
+                                        "Baixando {active_count} arquivo(s)… (Ctrl+J)"
+                                    )));
+                                }
+                            } else {
+                                hdr_dl_btn.remove_css_class("klyro-dl-active");
+                                hdr_dl_btn.remove_css_class("klyro-dl-start");
+                                side_dl_btn.remove_css_class("klyro-dl-active");
+                                hdr_dl_bar.set_visible(false);
+                                if completed && !cancelled {
+                                    let done_gen = dl_done_gen.get().wrapping_add(1);
+                                    dl_done_gen.set(done_gen);
+                                    hdr_dl_btn.add_css_class("klyro-dl-done");
+                                    side_dl_btn.add_css_class("klyro-dl-done");
+                                    hdr_dl_btn.set_tooltip_text(Some("Download concluído! (Ctrl+J)"));
+                                    let hdr_d = hdr_dl_btn.clone();
+                                    let side_d = side_dl_btn.clone();
+                                    let gen_c = dl_done_gen.clone();
+                                    let shut_d = shut_pump.clone();
+                                    gtk::glib::timeout_add_local_once(
+                                        Duration::from_millis(2600),
+                                        move || {
+                                            if !shut_d.get() && gen_c.get() == done_gen {
+                                                hdr_d.remove_css_class("klyro-dl-done");
+                                                side_d.remove_css_class("klyro-dl-done");
+                                                hdr_d.set_tooltip_text(Some("Downloads (Ctrl+J)"));
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    hdr_dl_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
+                                }
                             }
                             refresh_dl();
                         }

@@ -502,3 +502,69 @@
     min-height: 18px;
     border-radius: 4px;
 }
+
+/* Indicador animado de download na barra de título e lateral */
+@keyframes klyro-dl-bounce {
+    0% {
+        transform: translateY(-2px);
+    }
+    50% {
+        transform: translateY(2px);
+    }
+    100% {
+        transform: translateY(-2px);
+    }
+}
+
+@keyframes klyro-dl-pop {
+    0% {
+        transform: scale(0.75) translateY(-6px);
+        opacity: 0.6;
+    }
+    55% {
+        transform: scale(1.22) translateY(2px);
+        opacity: 1;
+    }
+    100% {
+        transform: scale(1.0) translateY(0);
+        opacity: 1;
+    }
+}
+
+.klyro-dl-active image {
+    color: @accent_color;
+    animation: klyro-dl-bounce 1.05s ease-in-out infinite;
+}
+
+.klyro-dl-start image {
+    animation: klyro-dl-pop 0.45s cubic-bezier(0.22, 1.0, 0.36, 1.0) 1;
+}
+
+.klyro-dl-done image {
+    color: #34d399;
+    transition: color 250ms ease;
+}
+
+.klyro-dl-progress trough {
+    min-height: 2.5px;
+    border-radius: 999px;
+    background-color: alpha(@borders, 0.45);
+}
+
+.klyro-dl-progress progress {
+    min-height: 2.5px;
+    border-radius: 999px;
+    background-color: @accent_color;
+}
+
+.klyro-dl-badge {
+    background-color: @accent_color;
+    color: #ffffff;
+    border: 1.5px solid @window_bg_color;
+    border-radius: 999px;
+    font-size: 9px;
+    font-weight: 800;
+    min-width: 14px;
+    min-height: 14px;
+    padding: 0 3px;
+}
