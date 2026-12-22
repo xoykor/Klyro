@@ -1915,6 +1915,10 @@ setTimeout(check,500);
                     if vis_changed {
                         x11::set_window_visible(display, xid, show);
                         host.was_hidden(i32::from(!show));
+                        if show {
+                            // Força o compositor Viz/XWayland a repintar a superfície ao voltar para a aba.
+                            host.was_resized();
+                        }
                     }
                     new_vis.insert(id, show);
                 }

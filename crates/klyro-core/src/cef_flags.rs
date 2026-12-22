@@ -61,7 +61,7 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
 
     if cfg.gpu_rasterization {
         switches.push(("enable-gpu-rasterization".into(), None));
-        switches.push(("enable-zero-copy".into(), None));
+        // `enable-zero-copy` causa tela preta/SurfaceSavedFrame vazio sob XWayland + AMD RDNA2 (CEF 158).
         switches.push(("ignore-gpu-blocklist".into(), None));
     }
 
