@@ -397,6 +397,7 @@ mod backend {
         site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
         pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         next_perm_id: Arc<AtomicU64>,
+        video_speeds: Arc<Mutex<HashMap<TabId, f64>>>,
     }
 
     wrap_life_span_handler! {
@@ -487,6 +488,11 @@ mod backend {
                 }
                 if let Ok(mut vis) = self.shared.last_visible.lock() {
                     vis.remove(&self.shared.tab_id);
+                }
+                if removed_ours
+                    && let Ok(mut sp) = self.shared.video_speeds.lock()
+                {
+                    sp.remove(&self.shared.tab_id);
                 }
                 // Destrói o container X11 de 24 bits SOMENTE após o Chromium encerrar a superfície EGL/GPU,
                 // evitando `eglSwapBuffers: Failed to retrieve the size of the parent window` e crash da GPU.
@@ -715,6 +721,16 @@ mod backend {
                 );
                 inject_youtube_pause_on_open(frame.as_deref_mut());
                 inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
+                let cur_speed = self
+                    .shared
+                    .video_speeds
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&self.shared.tab_id).copied())
+                    .unwrap_or(1.0);
+                if (cur_speed - 1.0).abs() > 0.001 {
+                    inject_video_speed(frame.as_deref_mut(), cur_speed);
+                }
                 inject_audio_observer(frame, &self.shared.audio_token);
             }
         }
@@ -992,6 +1008,43 @@ setTimeout(check,500);
         );
         let code = CefString::from(script.as_str());
         let script_url = CefString::from("klyro://audio-observer");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
+    }
+
+    pub(super) fn inject_video_speed(frame: Option<&mut Frame>, rate: f64) {
+        let Some(frame) = frame else { return };
+        let url = CefString::from(&frame.url()).to_string();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return;
+        }
+        let r = (rate.clamp(0.1, 6.0) * 10.0).round() / 10.0;
+        let script = format!(
+            r#"(()=>{{
+const rate={r:.1};
+window.__klyroSpeedRate=rate;
+const apply=(el)=>{{
+  if(!(el instanceof HTMLMediaElement))return;
+  try{{
+    if(Math.abs(el.playbackRate-rate)>0.001)el.playbackRate=rate;
+    if('preservesPitch' in el)el.preservesPitch=true;
+  }}catch(_){{}}
+}};
+for(const el of document.querySelectorAll('video,audio'))apply(el);
+if(!window.__klyroSpeedHooked){{
+  window.__klyroSpeedHooked=true;
+  for(const ev of ['play','playing','loadeddata','ratechange']){{
+    document.addEventListener(ev,(e)=>{{
+      const cur=window.__klyroSpeedRate;
+      if(cur&&Math.abs(cur-1.0)>0.001&&e.target instanceof HTMLMediaElement){{
+        apply(e.target);
+      }}
+    }},true);
+  }}
+}}
+}})();"#
+        );
+        let code = CefString::from(script.as_str());
+        let script_url = CefString::from("klyro://video-speed");
         frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
@@ -1668,6 +1721,7 @@ setTimeout(check,500);
         pub site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
         pub pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         pub next_perm_id: Arc<AtomicU64>,
+        pub video_speeds: Arc<Mutex<HashMap<TabId, f64>>>,
         pub incognito_ctx: Option<RequestContext>,
     }
 
@@ -1697,6 +1751,7 @@ setTimeout(check,500);
                 site_permissions: Arc::new(Mutex::new(config.allowed_site_permissions.clone())),
                 pending_permissions: Arc::new(Mutex::new(HashMap::new())),
                 next_perm_id: Arc::new(AtomicU64::new(1)),
+                video_speeds: Arc::new(Mutex::new(HashMap::new())),
                 incognito_ctx,
             };
             state.apply_color_scheme(config.theme);
@@ -1824,6 +1879,7 @@ setTimeout(check,500);
                 site_permissions: Arc::clone(&self.site_permissions),
                 pending_permissions: Arc::clone(&self.pending_permissions),
                 next_perm_id: Arc::clone(&self.next_perm_id),
+                video_speeds: Arc::clone(&self.video_speeds),
             };
 
             let mut client = KlyroClient::new(
@@ -2122,6 +2178,54 @@ impl CefHost {
             }
         }
         let _ = (tab_id, muted);
+    }
+
+    /// Define a velocidade de reprodução de vídeos/áudios HTML5 da aba (`0.1` a `6.0`),
+    /// aplicando imediatamente no frame principal e em todos os iframes carregados.
+    pub fn set_video_speed(&self, tab_id: TabId, rate: f64) -> f64 {
+        let clamped = (rate.clamp(0.1, 6.0) * 10.0).round() / 10.0;
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplFrame, sys};
+            if let Ok(mut sp) = self.real.video_speeds.lock() {
+                if (clamped - 1.0).abs() <= 0.001 {
+                    sp.remove(&tab_id);
+                } else {
+                    sp.insert(tab_id, clamped);
+                }
+            }
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser {
+                let mut main_id = None;
+                if let Some(mut mf) = browser.main_frame() {
+                    main_id = Some(cef::CefString::from(&mf.identifier()).to_string());
+                    backend::inject_video_speed(Some(&mut mf), clamped);
+                }
+                let mut list = cef::CefStringList::new();
+                browser.frame_identifiers(Some(&mut list));
+                let raw: *mut sys::_cef_string_list_t = (&mut list).into();
+                if !raw.is_null() {
+                    unsafe {
+                        let count = sys::cef_string_list_size(raw);
+                        for i in 0..count {
+                            let mut val: sys::cef_string_t = std::mem::zeroed();
+                            if sys::cef_string_list_value(raw, i, &mut val) > 0 {
+                                let fid_cef = cef::CefString::from(val);
+                                let fid_str = fid_cef.to_string();
+                                if main_id.as_deref() == Some(fid_str.as_str()) {
+                                    continue;
+                                }
+                                if let Some(mut f) = browser.frame_by_identifier(Some(&fid_cef)) {
+                                    backend::inject_video_speed(Some(&mut f), clamped);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tab_id;
+        clamped
     }
 
     pub fn open_devtools(&self, tab_id: TabId) {

@@ -334,6 +334,7 @@ pub fn build_window(
     };
 
     let tab_zooms: Rc<RefCell<HashMap<TabId, u32>>> = Rc::new(RefCell::new(HashMap::new()));
+    let tab_video_speeds: Rc<RefCell<HashMap<TabId, f64>>> = Rc::new(RefCell::new(HashMap::new()));
     let shutting_down = Rc::new(Cell::new(false));
     let theme_anim_gen = Rc::new(Cell::new(0u64));
     let open_perm_origins: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
@@ -474,8 +475,14 @@ pub fn build_window(
     header_downloads_btn.add_css_class("klyro-nav-btn");
     header_downloads_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
 
+    let speed_btn = gtk::Button::from_icon_name("media-seek-forward-symbolic");
+    speed_btn.add_css_class("flat");
+    speed_btn.add_css_class("klyro-nav-btn");
+    speed_btn.set_tooltip_text(Some("Velocidade do vídeo (0.1× a 6.0×) — Ctrl+[ / Ctrl+]"));
+
     header.pack_end(&devtools_btn);
     header.pack_end(&zoom_btn);
+    header.pack_end(&speed_btn);
     header.pack_end(&header_downloads_btn);
     root.append(&header);
 
@@ -763,6 +770,8 @@ pub fn build_window(
         let fwd_btn = fwd_btn.clone();
         let zoom_btn_ref = zoom_btn.clone();
         let tab_zooms_ref = tab_zooms.clone();
+        let speed_btn_ref = speed_btn.clone();
+        let tab_speeds_ref = tab_video_speeds.clone();
         let load_prog_ref = load_progress.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         Rc::new(move || {
@@ -779,6 +788,22 @@ pub fn build_window(
                 let z = tab_zooms_ref.borrow().get(&tab.id).copied().unwrap_or(100);
                 zoom_btn_ref.set_label(&format!("{z}%"));
                 zoom_btn_ref.set_visible(z != 100 && !is_internal && !is_blank);
+
+                let spd = tab_speeds_ref.borrow().get(&tab.id).copied().unwrap_or(1.0);
+                speed_btn_ref.set_visible(!is_internal && !is_blank);
+                if (spd - 1.0).abs() <= 0.001 {
+                    speed_btn_ref.remove_css_class("klyro-status-pill");
+                    speed_btn_ref.add_css_class("klyro-nav-btn");
+                    speed_btn_ref.set_icon_name("media-seek-forward-symbolic");
+                    speed_btn_ref.set_tooltip_text(Some("Velocidade do vídeo (0.1× a 6.0×) — Ctrl+[ / Ctrl+]"));
+                } else {
+                    speed_btn_ref.remove_css_class("klyro-nav-btn");
+                    speed_btn_ref.add_css_class("klyro-status-pill");
+                    speed_btn_ref.set_label(&format!("{spd:.1}×"));
+                    speed_btn_ref.set_tooltip_text(Some(&format!(
+                        "Velocidade do vídeo: {spd:.1}× — clique para ajustar (Ctrl+[ / Ctrl+])"
+                    )));
+                }
 
                 load_prog_ref.set_visible(tab.is_loading && !is_internal && !is_blank);
                 if tab.is_loading {
@@ -1977,6 +2002,157 @@ pub fn build_window(
             }
         });
     }
+    // Controle de velocidade de vídeo HTML5 (0.1× a 6.0×) na barra de título
+    let update_speed_ui: Rc<dyn Fn(TabId, f64)> = {
+        let cef_host = cef_host.clone();
+        let tab_video_speeds = tab_video_speeds.clone();
+        let speed_btn = speed_btn.clone();
+        let state = state.clone();
+        Rc::new(move |tab_id: TabId, rate: f64| {
+            let applied = cef_host.borrow().set_video_speed(tab_id, rate);
+            if (applied - 1.0).abs() <= 0.001 {
+                tab_video_speeds.borrow_mut().remove(&tab_id);
+            } else {
+                tab_video_speeds.borrow_mut().insert(tab_id, applied);
+            }
+            if state.borrow().tabs.active_id() == Some(tab_id) {
+                if (applied - 1.0).abs() <= 0.001 {
+                    speed_btn.remove_css_class("klyro-status-pill");
+                    speed_btn.add_css_class("klyro-nav-btn");
+                    speed_btn.set_icon_name("media-seek-forward-symbolic");
+                    speed_btn.set_tooltip_text(Some("Velocidade do vídeo (0.1× a 6.0×) — Ctrl+[ / Ctrl+]"));
+                } else {
+                    speed_btn.remove_css_class("klyro-nav-btn");
+                    speed_btn.add_css_class("klyro-status-pill");
+                    speed_btn.set_label(&format!("{applied:.1}×"));
+                    speed_btn.set_tooltip_text(Some(&format!(
+                        "Velocidade do vídeo: {applied:.1}× — clique para ajustar (Ctrl+[ / Ctrl+])"
+                    )));
+                }
+            }
+        })
+    };
+    {
+        let state = state.clone();
+        let host = cef_host.clone();
+        let viewport = viewport.clone();
+        let tab_speeds = tab_video_speeds.clone();
+        let apply_speed = update_speed_ui.clone();
+        speed_btn.connect_clicked(move |btn| {
+            host.borrow().release_focus_to_gtk(extract_xid(&viewport));
+            let Some(tab_id) = state.borrow().tabs.active_id() else {
+                return;
+            };
+            let current = tab_speeds.borrow().get(&tab_id).copied().unwrap_or(1.0);
+
+            let popover = gtk::Popover::new();
+            popover.add_css_class("klyro-shield-popover");
+            popover.set_parent(btn);
+            popover.set_autohide(true);
+
+            let box_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+            box_root.set_margin_top(12);
+            box_root.set_margin_bottom(12);
+            box_root.set_margin_start(14);
+            box_root.set_margin_end(14);
+            box_root.set_size_request(300, -1);
+
+            let top_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let title_lbl = gtk::Label::new(Some("Velocidade do vídeo"));
+            title_lbl.add_css_class("heading");
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_hexpand(true);
+            let val_lbl = gtk::Label::new(Some(&format!("{current:.1}×")));
+            val_lbl.add_css_class("klyro-status-pill");
+            top_row.append(&title_lbl);
+            top_row.append(&val_lbl);
+            box_root.append(&top_row);
+
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.1, 6.0, 0.1);
+            scale.set_draw_value(false);
+            scale.set_hexpand(true);
+            scale.set_value(current);
+            box_root.append(&scale);
+
+            let presets_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            presets_row.set_homogeneous(true);
+            let presets: &[(f64, &str)] = &[
+                (0.25, "0.25×"),
+                (0.5, "0.5×"),
+                (1.0, "1×"),
+                (1.5, "1.5×"),
+                (2.0, "2×"),
+                (3.0, "3×"),
+                (6.0, "6×"),
+            ];
+            let mut preset_btns: Vec<(f64, gtk::Button)> = Vec::new();
+            for &(val, lbl) in presets {
+                let pb = gtk::Button::with_label(lbl);
+                pb.add_css_class("flat");
+                if (current - val).abs() < 0.05 {
+                    pb.add_css_class("suggested-action");
+                }
+                presets_row.append(&pb);
+                preset_btns.push((val, pb));
+            }
+            box_root.append(&presets_row);
+
+            let hint = gtk::Label::new(Some("Atalhos: Ctrl+[ (-0.1×) · Ctrl+] (+0.1×) · preserva o tom"));
+            hint.add_css_class("dim-label");
+            hint.set_xalign(0.0);
+            box_root.append(&hint);
+
+            let syncing = Rc::new(Cell::new(false));
+            let val_lbl_s = val_lbl.clone();
+            let apply_s = apply_speed.clone();
+            let syncing_s = syncing.clone();
+            let pbtns_s = preset_btns.clone();
+            scale.connect_value_changed(move |sc| {
+                if syncing_s.get() {
+                    return;
+                }
+                let v = (sc.value().clamp(0.1, 6.0) * 10.0).round() / 10.0;
+                val_lbl_s.set_text(&format!("{v:.1}×"));
+                for (pv, pb) in &pbtns_s {
+                    if (v - pv).abs() < 0.05 {
+                        pb.add_css_class("suggested-action");
+                    } else {
+                        pb.remove_css_class("suggested-action");
+                    }
+                }
+                apply_s(tab_id, v);
+            });
+
+            for (val, pb) in preset_btns.clone() {
+                let sc_p = scale.clone();
+                let vl_p = val_lbl.clone();
+                let ap_p = apply_speed.clone();
+                let sy_p = syncing.clone();
+                let all_p = preset_btns.clone();
+                pb.connect_clicked(move |_| {
+                    sy_p.set(true);
+                    sc_p.set_value(val);
+                    sy_p.set(false);
+                    let rounded = (val * 10.0).round() / 10.0;
+                    vl_p.set_text(&format!("{rounded:.1}×"));
+                    for (pv, b) in &all_p {
+                        if (val - pv).abs() < 0.05 {
+                            b.add_css_class("suggested-action");
+                        } else {
+                            b.remove_css_class("suggested-action");
+                        }
+                    }
+                    ap_p(tab_id, val);
+                });
+            }
+
+            popover.set_child(Some(&box_root));
+            popover.connect_closed(|p| {
+                p.unparent();
+            });
+            popover.popup();
+        });
+    }
     {
         let state = state.clone();
         let host = cef_host.clone();
@@ -2340,6 +2516,8 @@ pub fn build_window(
         let open_int = open_internal_tab.clone();
         let refresh = refresh_viewport_info.clone();
         let zoom_btn = zoom_btn.clone();
+        let tab_speeds_key = tab_video_speeds.clone();
+        let update_speed_key = update_speed_ui.clone();
         let close_tab_key = close_tab_with_freeze.clone();
 
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
@@ -2374,6 +2552,20 @@ pub fn build_window(
                     {
                         zoom_btn.set_label(&format!("{p}%"));
                         zoom_btn.set_visible(false);
+                    }
+                    gtk::glib::Propagation::Stop
+                }
+                (true, false, gtk::gdk::Key::bracketleft) => {
+                    if let Some(id) = state.borrow().tabs.active_id() {
+                        let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
+                        update_speed_key(id, (cur - 0.1).max(0.1));
+                    }
+                    gtk::glib::Propagation::Stop
+                }
+                (true, false, gtk::gdk::Key::bracketright) => {
+                    if let Some(id) = state.borrow().tabs.active_id() {
+                        let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
+                        update_speed_key(id, (cur + 0.1).min(6.0));
                     }
                     gtk::glib::Propagation::Stop
                 }
