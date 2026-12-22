@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -73,6 +73,9 @@ pub struct KlyroConfig {
     pub adblock_enabled: bool,
     pub adblock_allowlist: BTreeSet<String>,
 
+    /// Permissões concedidas permanentemente por origem (ex.: `"https://web.whatsapp.com"` -> `{"mic"}`).
+    pub allowed_site_permissions: BTreeMap<String, BTreeSet<String>>,
+
     /// Esconde prateleiras, cards, abas e botões do YouTube Shorts (com efeito imediato).
     pub block_youtube_shorts: bool,
 
@@ -103,6 +106,7 @@ impl Default for KlyroConfig {
             sidebar_width: 248,
             adblock_enabled: true,
             adblock_allowlist: BTreeSet::new(),
+            allowed_site_permissions: BTreeMap::new(),
             block_youtube_shorts: true,
             hibernation_enabled: true,
             hibernation_minutes: 10,
@@ -140,6 +144,26 @@ impl KlyroConfig {
         fs::write(&paths.config_file, content)
             .with_context(|| format!("Falha ao gravar {}", paths.config_file.display()))?;
         Ok(())
+    }
+
+    pub fn is_site_permission_allowed(&self, origin: &str, perm: &str) -> bool {
+        self.allowed_site_permissions
+            .get(origin)
+            .is_some_and(|set| set.contains(perm))
+    }
+
+    pub fn set_site_permission(&mut self, origin: &str, perm: &str, allowed: bool) {
+        if allowed {
+            self.allowed_site_permissions
+                .entry(origin.to_string())
+                .or_default()
+                .insert(perm.to_string());
+        } else if let Some(set) = self.allowed_site_permissions.get_mut(origin) {
+            set.remove(perm);
+            if set.is_empty() {
+                self.allowed_site_permissions.remove(origin);
+            }
+        }
     }
 
     pub fn resolved_download_dir(&self) -> PathBuf {

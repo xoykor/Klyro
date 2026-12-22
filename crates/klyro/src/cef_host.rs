@@ -18,6 +18,7 @@ pub enum BrowserEvent {
     DownloadStarted { download_key: u32, url: String, suggested_name: String, file_path: String, mime_type: String, total_bytes: i64 },
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
+    PermissionRequested { request_id: u64, origin: String, permissions: Vec<String> },
     BrowserFocused,
 }
 
@@ -57,9 +58,55 @@ mod backend {
     use crate::platform::x11;
     use cef::args::Args;
     use cef::*;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+
+    pub enum PendingPermission {
+        Media {
+            callback: MediaAccessCallback,
+            requested: u32,
+        },
+        Prompt {
+            callback: PermissionPromptCallback,
+        },
+    }
+
+    fn normalize_origin_str(raw: &str) -> String {
+        klyro_core::url_bar::extract_origin(raw)
+            .unwrap_or_else(|| raw.trim_end_matches('/').to_string())
+    }
+
+    fn media_perm_names(mask: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        if (mask & sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32) != 0 {
+            out.push("mic".to_string());
+        }
+        if (mask & sys::cef_media_access_permission_types_t::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32) != 0 {
+            out.push("camera".to_string());
+        }
+        out
+    }
+
+    fn prompt_perm_names(mask: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        if (mask & sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_MIC_STREAM as u32) != 0 {
+            out.push("mic".to_string());
+        }
+        if (mask & sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_CAMERA_STREAM as u32) != 0
+            || (mask & sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM as u32) != 0
+        {
+            out.push("camera".to_string());
+        }
+        if (mask & sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_NOTIFICATIONS as u32) != 0 {
+            out.push("notifications".to_string());
+        }
+        if (mask & sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_GEOLOCATION as u32) != 0 {
+            out.push("geolocation".to_string());
+        }
+        out
+    }
 
     wrap_app! {
         pub struct KlyroCefApp {
@@ -214,6 +261,9 @@ mod backend {
         block_youtube_shorts: Arc<AtomicBool>,
         gtk_holds_focus: Arc<AtomicBool>,
         download_dir: PathBuf,
+        site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+        pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
+        next_perm_id: Arc<AtomicU64>,
     }
 
     wrap_life_span_handler! {
@@ -1127,6 +1177,109 @@ setTimeout(check,500);
         }
     }
 
+    wrap_permission_handler! {
+        struct KlyroPermission {
+            shared: TabShared,
+        }
+
+        impl PermissionHandler {
+            fn on_request_media_access_permission(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                requesting_origin: Option<&CefString>,
+                requested_permissions: u32,
+                callback: Option<&mut MediaAccessCallback>,
+            ) -> ::std::os::raw::c_int {
+                let Some(cb) = callback else { return 0 };
+                let origin = requesting_origin
+                    .map(|s| normalize_origin_str(&s.to_string()))
+                    .unwrap_or_default();
+                let perms = media_perm_names(requested_permissions);
+                if perms.is_empty() {
+                    cb.cont(0);
+                    return 1;
+                }
+                let all_allowed = self
+                    .shared
+                    .site_permissions
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&origin).map(|s| perms.iter().all(|p| s.contains(p))))
+                    .unwrap_or(false);
+                if all_allowed {
+                    cb.cont(requested_permissions);
+                    return 1;
+                }
+                let request_id = self.shared.next_perm_id.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut pending) = self.shared.pending_permissions.lock() {
+                    pending.insert(
+                        request_id,
+                        PendingPermission::Media {
+                            callback: cb.clone(),
+                            requested: requested_permissions,
+                        },
+                    );
+                }
+                let _ = self.shared.tx.send(BrowserEvent::PermissionRequested {
+                    request_id,
+                    origin,
+                    permissions: perms,
+                });
+                1
+            }
+
+            fn on_show_permission_prompt(
+                &self,
+                _browser: Option<&mut Browser>,
+                _prompt_id: u64,
+                requesting_origin: Option<&CefString>,
+                requested_permissions: u32,
+                callback: Option<&mut PermissionPromptCallback>,
+            ) -> ::std::os::raw::c_int {
+                let Some(cb) = callback else { return 0 };
+                let origin = requesting_origin
+                    .map(|s| normalize_origin_str(&s.to_string()))
+                    .unwrap_or_default();
+                let perms = prompt_perm_names(requested_permissions);
+                if perms.is_empty() {
+                    cb.cont(PermissionRequestResult::from(
+                        sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_DENY,
+                    ));
+                    return 1;
+                }
+                let all_allowed = self
+                    .shared
+                    .site_permissions
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&origin).map(|s| perms.iter().all(|p| s.contains(p))))
+                    .unwrap_or(false);
+                if all_allowed {
+                    cb.cont(PermissionRequestResult::from(
+                        sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_ACCEPT,
+                    ));
+                    return 1;
+                }
+                let request_id = self.shared.next_perm_id.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut pending) = self.shared.pending_permissions.lock() {
+                    pending.insert(
+                        request_id,
+                        PendingPermission::Prompt {
+                            callback: cb.clone(),
+                        },
+                    );
+                }
+                let _ = self.shared.tx.send(BrowserEvent::PermissionRequested {
+                    request_id,
+                    origin,
+                    permissions: perms,
+                });
+                1
+            }
+        }
+    }
+
     wrap_client! {
         struct KlyroClient {
             life_span: LifeSpanHandler,
@@ -1137,6 +1290,7 @@ setTimeout(check,500);
             context_menu: ContextMenuHandler,
             keyboard: KeyboardHandler,
             focus: FocusHandler,
+            permission: PermissionHandler,
         }
 
         impl Client {
@@ -1164,6 +1318,9 @@ setTimeout(check,500);
             fn focus_handler(&self) -> Option<FocusHandler> {
                 Some(self.focus.clone())
             }
+            fn permission_handler(&self) -> Option<PermissionHandler> {
+                Some(self.permission.clone())
+            }
         }
     }
 
@@ -1177,6 +1334,9 @@ setTimeout(check,500);
         pub block_youtube_shorts: Arc<AtomicBool>,
         pub gtk_holds_focus: Arc<AtomicBool>,
         pub download_dir: PathBuf,
+        pub site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+        pub pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
+        pub next_perm_id: Arc<AtomicU64>,
         pub incognito_ctx: Option<RequestContext>,
     }
 
@@ -1200,6 +1360,9 @@ setTimeout(check,500);
                 block_youtube_shorts: Arc::new(AtomicBool::new(config.block_youtube_shorts)),
                 gtk_holds_focus: Arc::new(AtomicBool::new(false)),
                 download_dir: config.resolved_download_dir(),
+                site_permissions: Arc::new(Mutex::new(config.allowed_site_permissions.clone())),
+                pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+                next_perm_id: Arc::new(AtomicU64::new(1)),
                 incognito_ctx,
             };
             state.apply_color_scheme(config.theme);
@@ -1288,6 +1451,9 @@ setTimeout(check,500);
                 block_youtube_shorts: Arc::clone(&self.block_youtube_shorts),
                 gtk_holds_focus: Arc::clone(&self.gtk_holds_focus),
                 download_dir: self.download_dir.clone(),
+                site_permissions: Arc::clone(&self.site_permissions),
+                pending_permissions: Arc::clone(&self.pending_permissions),
+                next_perm_id: Arc::clone(&self.next_perm_id),
             };
 
             let mut client = KlyroClient::new(
@@ -1298,7 +1464,8 @@ setTimeout(check,500);
                 KlyroDownload::new(shared.clone()),
                 KlyroContextMenu::new(shared.clone()),
                 KlyroKeyboard::new(shared.clone()),
-                KlyroFocus::new(shared),
+                KlyroFocus::new(shared.clone()),
+                KlyroPermission::new(shared),
             );
             let url_cef = CefString::from(url);
             let mut ctx = if incognito {
@@ -1607,6 +1774,52 @@ impl CefHost {
         #[cfg(feature = "cef-backend")]
         self.real.set_block_youtube_shorts(enabled);
         let _ = enabled;
+    }
+
+    pub fn set_site_permission(&self, origin: &str, perm: &str, allowed: bool) {
+        #[cfg(feature = "cef-backend")]
+        if let Ok(mut map) = self.real.site_permissions.lock() {
+            if allowed {
+                map.entry(origin.to_string())
+                    .or_default()
+                    .insert(perm.to_string());
+            } else if let Some(set) = map.get_mut(origin) {
+                set.remove(perm);
+                if set.is_empty() {
+                    map.remove(origin);
+                }
+            }
+        }
+        let _ = (origin, perm, allowed);
+    }
+
+    pub fn respond_permission(&self, request_id: u64, allow: bool) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplMediaAccessCallback, ImplPermissionPromptCallback, PermissionRequestResult, sys};
+            let entry = self
+                .real
+                .pending_permissions
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&request_id));
+            if let Some(pending) = entry {
+                match pending {
+                    backend::PendingPermission::Media { callback, requested } => {
+                        callback.cont(if allow { requested } else { 0 });
+                    }
+                    backend::PendingPermission::Prompt { callback } => {
+                        let res = if allow {
+                            sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_ACCEPT
+                        } else {
+                            sys::cef_permission_request_result_t::CEF_PERMISSION_RESULT_DENY
+                        };
+                        callback.cont(PermissionRequestResult::from(res));
+                    }
+                }
+            }
+        }
+        let _ = (request_id, allow);
     }
 
     pub fn zoom_delta(&self, tab_id: TabId, delta: i32) -> Option<u32> {

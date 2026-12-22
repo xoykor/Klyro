@@ -2050,6 +2050,51 @@ pub fn build_window(
                 });
             }
 
+            // Permissões do site (Microfone, Câmera, Notificações) — persistem por origem
+            if let Some(origin) = klyro_core::url_bar::extract_origin(&url) {
+                box_root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                let perm_hdr = gtk::Label::new(Some("Permissões deste site"));
+                perm_hdr.set_xalign(0.0);
+                perm_hdr.add_css_class("heading");
+                box_root.append(&perm_hdr);
+
+                for (perm_key, perm_label) in [
+                    ("mic", "Microfone"),
+                    ("camera", "Câmera"),
+                    ("notifications", "Notificações"),
+                ] {
+                    let p_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                    let p_lbl = gtk::Label::new(Some(perm_label));
+                    p_lbl.set_xalign(0.0);
+                    p_lbl.set_hexpand(true);
+                    let p_sw = gtk::Switch::new();
+                    p_sw.set_valign(gtk::Align::Center);
+                    let currently = state
+                        .borrow()
+                        .config
+                        .is_site_permission_allowed(&origin, perm_key);
+                    p_sw.set_active(currently);
+                    p_row.append(&p_lbl);
+                    p_row.append(&p_sw);
+                    box_root.append(&p_row);
+
+                    let st_p = state.clone();
+                    let h_p = host.clone();
+                    let orig_p = origin.clone();
+                    let rel_btn_p = reload_hint_btn.clone();
+                    p_sw.connect_state_set(move |_, active| {
+                        {
+                            let mut st = st_p.borrow_mut();
+                            st.config.set_site_permission(&orig_p, perm_key, active);
+                            st.persist_config();
+                        }
+                        h_p.borrow().set_site_permission(&orig_p, perm_key, active);
+                        rel_btn_p.add_css_class("suggested-action");
+                        gtk::glib::Propagation::Proceed
+                    });
+                }
+            }
+
             if !is_blank && !is_internal {
                 box_root.append(&reload_hint_btn);
             }
@@ -2576,6 +2621,121 @@ pub fn build_window(
                         if let Ok(vault) = state.borrow_mut().ensure_vault() {
                             let _ = vault.upsert(&origin, &username, &password, "");
                         }
+                    }
+                    BrowserEvent::PermissionRequested {
+                        request_id,
+                        origin,
+                        permissions,
+                    } => {
+                        let perm_labels: Vec<&str> = permissions
+                            .iter()
+                            .map(|p| match p.as_str() {
+                                "mic" => "Microfone",
+                                "camera" => "Câmera",
+                                "notifications" => "Notificações",
+                                "geolocation" => "Localização",
+                                other => other,
+                            })
+                            .collect();
+                        let perm_text = perm_labels.join(" e ");
+
+                        cef_host
+                            .borrow()
+                            .release_focus_to_gtk(extract_xid(&viewport));
+
+                        let dlg = adw::Window::builder()
+                            .transient_for(&win_w)
+                            .modal(false)
+                            .title("Permissão solicitada — Klyro")
+                            .default_width(px(400, ui_scale))
+                            .resizable(false)
+                            .build();
+                        let root_p = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                        root_p.append(&adw::HeaderBar::new());
+                        let body_p = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                        body_p.set_margin_top(14);
+                        body_p.set_margin_bottom(14);
+                        body_p.set_margin_start(16);
+                        body_p.set_margin_end(16);
+
+                        let msg = gtk::Label::builder()
+                            .label(format!(
+                                "O site \"{origin}\" quer usar: {perm_text}."
+                            ))
+                            .wrap(true)
+                            .xalign(0.0)
+                            .build();
+                        body_p.append(&msg);
+
+                        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                        actions.set_halign(gtk::Align::End);
+                        let deny_btn = gtk::Button::with_label("Bloquear");
+                        let once_btn = gtk::Button::with_label("Permitir desta vez");
+                        let always_btn = gtk::Button::with_label("Sempre permitir");
+                        always_btn.add_css_class("suggested-action");
+                        actions.append(&deny_btn);
+                        actions.append(&once_btn);
+                        actions.append(&always_btn);
+                        body_p.append(&actions);
+                        root_p.append(&body_p);
+                        dlg.set_content(Some(&root_p));
+
+                        let answered = Rc::new(Cell::new(false));
+                        {
+                            let h = cef_host.clone();
+                            let d = dlg.clone();
+                            let ans = answered.clone();
+                            deny_btn.connect_clicked(move |_| {
+                                ans.set(true);
+                                h.borrow().respond_permission(request_id, false);
+                                d.close();
+                            });
+                        }
+                        {
+                            let h = cef_host.clone();
+                            let d = dlg.clone();
+                            let ans = answered.clone();
+                            once_btn.connect_clicked(move |_| {
+                                ans.set(true);
+                                h.borrow().respond_permission(request_id, true);
+                                d.close();
+                            });
+                        }
+                        {
+                            let st_c = state.clone();
+                            let h = cef_host.clone();
+                            let d = dlg.clone();
+                            let ans = answered.clone();
+                            let orig_c = origin.clone();
+                            let perms_c = permissions.clone();
+                            always_btn.connect_clicked(move |_| {
+                                ans.set(true);
+                                {
+                                    let mut st = st_c.borrow_mut();
+                                    for p in &perms_c {
+                                        st.config.set_site_permission(&orig_c, p, true);
+                                    }
+                                    st.persist_config();
+                                }
+                                let host_b = h.borrow();
+                                for p in &perms_c {
+                                    host_b.set_site_permission(&orig_c, p, true);
+                                }
+                                host_b.respond_permission(request_id, true);
+                                d.close();
+                            });
+                        }
+                        {
+                            let h = cef_host.clone();
+                            let ans = answered.clone();
+                            dlg.connect_close_request(move |_| {
+                                if !ans.get() {
+                                    h.borrow().respond_permission(request_id, false);
+                                }
+                                gtk::glib::Propagation::Proceed
+                            });
+                        }
+                        dlg.present();
                     }
                     BrowserEvent::BrowserFocused => {
                         release_url_pump();
