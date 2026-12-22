@@ -26,6 +26,11 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         ("no-pings".into(), None),
         ("no-default-browser-check".into(), None),
         ("metrics-recording-only".into(), None),
+        // Novas abas/sessões restauradas (ex.: YouTube) abrem pausadas até você interagir com a página.
+        (
+            "autoplay-policy".into(),
+            Some("document-user-activation-required".into()),
+        ),
     ];
 
     // Recursos de vídeo e aceleração GPU.
