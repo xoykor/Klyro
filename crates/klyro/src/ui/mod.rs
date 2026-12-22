@@ -436,6 +436,7 @@ pub fn build_window(
 
     let freeze_bottom_px = Rc::new(Cell::new(0i32));
     let freeze_gen = Rc::new(Cell::new(0u64));
+    let pending_scroll_restore: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
     let known_tabs: Rc<RefCell<Option<HashSet<TabId>>>> = Rc::new(RefCell::new(None));
     let bg_pulse_tabs: Rc<RefCell<HashSet<TabId>>> = Rc::new(RefCell::new(HashSet::new()));
     let closing_tabs: Rc<RefCell<HashSet<TabId>>> = Rc::new(RefCell::new(HashSet::new()));
@@ -797,6 +798,7 @@ pub fn build_window(
         let bot_sp = tabs_bottom_spacer.clone();
         let bot_px = freeze_bottom_px.clone();
         let fgen = freeze_gen.clone();
+        let pending_scroll_restore = pending_scroll_restore.clone();
         let closing_tabs = closing_tabs.clone();
         let tab_revealers = tab_revealers.clone();
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
@@ -839,6 +841,7 @@ pub fn build_window(
             let bot_sp = bot_sp.clone();
             let bot_px = bot_px.clone();
             let fgen = fgen.clone();
+            let pending_scroll_restore = pending_scroll_restore.clone();
             let closing_tabs = closing_tabs.clone();
             let rebuild_tabs_ref = rebuild_tabs_ref.clone();
             gtk::glib::timeout_add_local_once(Duration::from_millis(145), move || {
@@ -902,14 +905,13 @@ pub fn build_window(
                     });
                 }
 
+                if next_scroll > 0.0 {
+                    pending_scroll_restore.set(Some(next_scroll));
+                }
                 let ref_idle = rebuild_tabs_ref.clone();
-                let scroll_idle = tabs_scroll.clone();
                 gtk::glib::idle_add_local_once(move || {
                     if let Some(f) = ref_idle.borrow().as_ref() {
                         f();
-                    }
-                    if next_scroll > 0.0 {
-                        scroll_idle.vadjustment().set_value(next_scroll);
                     }
                 });
             });
@@ -921,6 +923,8 @@ pub fn build_window(
         let state = state.clone();
         let cef_host = cef_host.clone();
         let tabs_box = tabs_box.clone();
+        let tabs_scroll = tabs_scroll.clone();
+        let pending_scroll_restore = pending_scroll_restore.clone();
         let vp_rebuild = viewport.clone();
         let favicons = favicons.clone();
         let refresh_viewport_info = refresh_viewport_info.clone();
@@ -932,6 +936,32 @@ pub fn build_window(
         let closing_tabs = closing_tabs.clone();
         let tab_revealers = tab_revealers.clone();
         Rc::new(move || {
+            // Preserva a posição de rolagem antes de esvaziar `tabs_box` (evita o GTK4
+            // resetar `vadjustment` para 0 enquanto o novo tamanho ainda não foi medido).
+            let target_scroll = pending_scroll_restore
+                .take()
+                .unwrap_or_else(|| tabs_scroll.vadjustment().value());
+            let schedule_scroll_restore = |sw: &gtk::ScrolledWindow, val: f64| {
+                if val <= 0.0 {
+                    return;
+                }
+                let attempts = Rc::new(Cell::new(0u8));
+                sw.add_tick_callback(move |s, _| {
+                    let adj = s.vadjustment();
+                    let max_val = (adj.upper() - adj.page_size()).max(0.0);
+                    let n = attempts.get().saturating_add(1);
+                    attempts.set(n);
+                    if max_val > 0.0 {
+                        adj.set_value(val.min(max_val));
+                    }
+                    if n >= 3 {
+                        gtk::glib::ControlFlow::Break
+                    } else {
+                        gtk::glib::ControlFlow::Continue
+                    }
+                });
+            };
+
             while let Some(c) = tabs_box.first_child() {
                 tabs_box.remove(&c);
             }
@@ -1158,6 +1188,7 @@ pub fn build_window(
                     let wrapped = wrap_tab_animated(tab_id, overlay.upcast_ref());
                     tabs_box.append(&wrapped);
                 }
+                schedule_scroll_restore(&tabs_scroll, target_scroll);
                 refresh_viewport_info();
                 return;
             }
@@ -1281,6 +1312,7 @@ pub fn build_window(
 
             append_section("FIXADAS", pinned);
             append_section("ABAS", normal);
+            schedule_scroll_restore(&tabs_scroll, target_scroll);
             refresh_viewport_info();
         })
     };
