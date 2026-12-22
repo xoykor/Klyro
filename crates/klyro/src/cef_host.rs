@@ -869,9 +869,7 @@ setTimeout(()=>clearInterval(t),15000);
 if(window.__klyroYtSkip)return;
 window.__klyroYtSkip=true;
 let mutedByKlyro=false;
-let scheduled=false;
 const tick=()=>{
-  scheduled=false;
   const player=document.querySelector('#movie_player');
   const adActive=player&&(player.classList.contains('ad-showing')||player.classList.contains('ad-interrupting'));
   const v=player&&player.querySelector('video');
@@ -890,10 +888,6 @@ const tick=()=>{
   const skip=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
   if(skip)skip.click();
 };
-const scheduleTick=()=>{if(!scheduled){scheduled=true;requestAnimationFrame(tick);}};
-if(document.documentElement){
-  new MutationObserver(scheduleTick).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
-}
 setInterval(tick,500);
 })();"#;
         let code = CefString::from(YT_SKIP_JS);

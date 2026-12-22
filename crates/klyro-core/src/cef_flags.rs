@@ -75,12 +75,11 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
     }
 
     if cfg.low_ram_mode {
-        // Compartilha renderer entre abas do mesmo site (ex.: várias abas do YouTube),
-        // limita renderers simultâneos e reduz caches em memória sem desligar JIT/GPU.
-        switches.push(("process-per-site".into(), None));
+        // Mantém renderers isolados por aba/site (evita um único processo YouTube explodir
+        // para ~4 GB e derrubar/travar o vídeo inteiro; ao hibernar, a RAM volta de verdade).
         switches.push(("disk-cache-size".into(), Some("268435456".into()))); // 256 MiB
         switches.push(("media-cache-size".into(), Some("33554432".into()))); // 32 MiB
-        switches.push(("renderer-process-limit".into(), Some("3".into())));
+        switches.push(("renderer-process-limit".into(), Some("6".into())));
     }
 
     switches.push(("disable-features".into(), Some(disabled_features.join(","))));
