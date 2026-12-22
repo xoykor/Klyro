@@ -13,9 +13,15 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 BIN_DIR="$(cd "$(dirname "$BIN")" && pwd)"
-CEF_DIR="${CEF_PATH:-$BIN_DIR}"
-export CEF_PATH="$CEF_DIR"
-export LD_LIBRARY_PATH="${BIN_DIR}:${CEF_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [[ -z "${CEF_PATH:-}" && -f "/usr/lib/cef/libcef.so" ]]; then
+    CEF_DIR="/usr/lib/cef"
+    export CEF_PATH="$CEF_DIR"
+    export LD_LIBRARY_PATH="${CEF_DIR}:${BIN_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+else
+    CEF_DIR="${CEF_PATH:-$BIN_DIR}"
+    export CEF_PATH="$CEF_DIR"
+    export LD_LIBRARY_PATH="${BIN_DIR}:${CEF_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 
 # X11/XWayland permite embedding windowed zero-copy na GPU (evita memcpy de frames na CPU).
 export GDK_BACKEND=x11

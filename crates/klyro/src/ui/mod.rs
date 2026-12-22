@@ -2509,7 +2509,19 @@ pub fn build_window(
         let vp = viewport.clone();
         passwords_btn.connect_clicked(move |_| {
             host.borrow().release_focus_to_gtk(extract_xid(&vp));
-            dialogs::show_passwords_dialog(&win, st.clone());
+            let st_af = st.clone();
+            let host_af = host.clone();
+            dialogs::show_passwords_dialog(
+                &win,
+                st.clone(),
+                Rc::new(move |user, pw| {
+                    if let Some(id) = st_af.borrow().tabs.active_id() {
+                        let h = host_af.borrow();
+                        h.autofill_credentials(id, &user, &pw);
+                        h.focus_browser(id);
+                    }
+                }),
+            );
         });
     }
     {
@@ -2696,7 +2708,19 @@ pub fn build_window(
                     gtk::glib::Propagation::Stop
                 }
                 (true, true, gtk::gdk::Key::P) | (true, true, gtk::gdk::Key::p) => {
-                    dialogs::show_passwords_dialog(&win, state.clone());
+                    let st_af = state.clone();
+                    let host_af = cef_host.clone();
+                    dialogs::show_passwords_dialog(
+                        &win,
+                        state.clone(),
+                        Rc::new(move |user, pw| {
+                            if let Some(id) = st_af.borrow().tabs.active_id() {
+                                let h = host_af.borrow();
+                                h.autofill_credentials(id, &user, &pw);
+                                h.focus_browser(id);
+                            }
+                        }),
+                    );
                     gtk::glib::Propagation::Stop
                 }
                 _ => gtk::glib::Propagation::Proceed,

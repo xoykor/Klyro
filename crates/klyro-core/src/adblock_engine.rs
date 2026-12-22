@@ -32,6 +32,14 @@ pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
         "peter-lowe.txt",
         "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
     ),
+    (
+        "urlhaus-malware.txt",
+        "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt",
+    ),
+    (
+        "phishing-army.txt",
+        "https://phishing.army/download/phishing_army_blocklist_extended.txt",
+    ),
 ];
 
 /// Regras essenciais embutidas para cortar anúncios, rastreadores e telemetria

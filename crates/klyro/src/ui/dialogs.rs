@@ -3,12 +3,13 @@ use crate::ui::state::SharedState;
 use adw::prelude::*;
 use klyro_core::{
     BitwardenBackend, BitwardenStatus, HistoryClearRange, KlyroTheme, SearchEngine, ThemeMode,
-    bitwarden_get_password, bitwarden_list, bitwarden_list_for_url, bitwarden_lock,
-    bitwarden_status, bitwarden_sync, bitwarden_unlock, bitwarden_unlock_with_password,
-    delete_installed_theme, discover_firefox_profiles, filter_query_for_url, generate_password,
-    import_bookmarks_from_profile, import_entries_into_bitwarden, import_history_from_profile,
-    import_passwords_from_csv, import_passwords_from_profile_isolated, list_installed_themes,
-    parse_hex_color, read_passwords_from_profile_isolated,
+    bitwarden_get_password, bitwarden_get_secret, bitwarden_list, bitwarden_list_for_url,
+    bitwarden_lock, bitwarden_status, bitwarden_sync, bitwarden_unlock,
+    bitwarden_unlock_with_password, delete_installed_theme, discover_firefox_profiles,
+    filter_query_for_url, generate_password, import_bookmarks_from_profile,
+    import_entries_into_bitwarden, import_history_from_profile, import_passwords_from_csv,
+    import_passwords_from_profile_isolated, list_installed_themes, parse_hex_color,
+    read_passwords_from_profile_isolated,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -36,7 +37,11 @@ fn make_dialog_window(parent: &adw::ApplicationWindow, title: &str, width: i32, 
 }
 
 /// Gerenciador de senhas integrado ao Bitwarden (`rbw`/`bw`) + cofre local KWallet.
-pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState) {
+pub fn show_passwords_dialog(
+    parent: &adw::ApplicationWindow,
+    state: SharedState,
+    on_autofill: Rc<dyn Fn(String, String)>,
+) {
     let win = make_dialog_window(parent, "Cofre de Senhas — Klyro", 680, 560);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -158,6 +163,8 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         let bw_gen = bw_gen.clone();
         let bw_site_mode = bw_site_mode.clone();
         let active_url = active_page_url.clone();
+        let autofill_bw = on_autofill.clone();
+        let win_bw = win.clone();
         Rc::new(move |query: &str| {
             let my_gen = bw_gen.get().wrapping_add(1);
             bw_gen.set(my_gen);
@@ -189,6 +196,8 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
             let bw_sync_btn = bw_sync_btn.clone();
             let bw_from_ff_btn = bw_from_ff_btn.clone();
             let bw_mirror_btn = bw_mirror_btn.clone();
+            let autofill_bw_inner = autofill_bw.clone();
+            let win_bw_inner = win_bw.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
                 if bw_gen_c.get() != my_gen {
                     return gtk::glib::ControlFlow::Break;
@@ -364,6 +373,53 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                                                     );
                                                 });
 
+                                                let fill_bw = gtk::Button::with_label("Preencher");
+                                                fill_bw.add_css_class("suggested-action");
+                                                fill_bw.set_valign(gtk::Align::Center);
+                                                fill_bw.set_tooltip_text(Some("Preencher usuário e senha na aba ativa"));
+                                                {
+                                                    let id = entry.id.clone();
+                                                    let status_f = status_c.clone();
+                                                    let af = autofill_bw_inner.clone();
+                                                    let wc = win_bw_inner.clone();
+                                                    fill_bw.connect_clicked(move |btn| {
+                                                        btn.set_sensitive(false);
+                                                        let (ptx, prx) = std::sync::mpsc::channel();
+                                                        let id_bg = id.clone();
+                                                        std::thread::spawn(move || {
+                                                            let _ = ptx.send(bitwarden_get_secret(&id_bg));
+                                                        });
+                                                        let btn_cb = btn.clone();
+                                                        let st_cb = status_f.clone();
+                                                        let af_cb = af.clone();
+                                                        let wc_cb = wc.clone();
+                                                        gtk::glib::timeout_add_local(
+                                                            std::time::Duration::from_millis(60),
+                                                            move || match prx.try_recv() {
+                                                                Ok(Ok(secret)) => {
+                                                                    btn_cb.set_sensitive(true);
+                                                                    af_cb(secret.username, secret.password);
+                                                                    wc_cb.close();
+                                                                    gtk::glib::ControlFlow::Break
+                                                                }
+                                                                Ok(Err(err)) => {
+                                                                    btn_cb.set_sensitive(true);
+                                                                    st_cb.set_text(&format!("Erro ao preencher: {err}"));
+                                                                    gtk::glib::ControlFlow::Break
+                                                                }
+                                                                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                                                    gtk::glib::ControlFlow::Continue
+                                                                }
+                                                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                                                    btn_cb.set_sensitive(true);
+                                                                    gtk::glib::ControlFlow::Break
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                }
+
+                                                row.add_suffix(&fill_bw);
                                                 row.add_suffix(&copy_user);
                                                 row.add_suffix(&copy_pw);
                                                 bw_list.append(&row);
@@ -624,21 +680,22 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
             });
         });
     }
+    let populate_slot: Rc<std::cell::RefCell<Option<Rc<dyn Fn(&str)>>>> =
+        Rc::new(std::cell::RefCell::new(None));
     {
         let state_m = state.clone();
         let status_c = bw_status_label.clone();
+        let populate_cb = populate_slot.clone();
         bw_mirror_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
             status_c.set_text("Copiando entradas do Bitwarden para o cofre local...");
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let res = (|| -> anyhow::Result<Vec<(String, String, String)>> {
-                    let entries = bitwarden_list("")?;
+                    let secrets = klyro_core::bitwarden_list_secrets()?;
                     let mut batch = Vec::new();
-                    for e in entries {
-                        if let Ok(sec) = klyro_core::bitwarden_get_secret(&e.id)
-                            && !sec.password.is_empty()
-                        {
+                    for sec in secrets {
+                        if !sec.password.is_empty() {
                             let origin = sec
                                 .uris
                                 .iter()
@@ -658,19 +715,34 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
             let st_m = state_m.clone();
             let status_cb = status_c.clone();
             let btn_cb = btn.clone();
+            let pop_cb = populate_cb.clone();
             gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
                 match rx.try_recv() {
                     Ok(Ok(batch)) => {
                         btn_cb.set_sensitive(true);
-                        let mut st = st_m.borrow_mut();
-                        match st.ensure_vault() {
-                            Ok(vault) => match vault.merge_batch(batch) {
-                                Ok((added, skipped)) => status_cb.set_text(&format!(
-                                    "Backup offline concluído: {added} credenciais copiadas ({skipped} ignoradas)."
-                                )),
-                                Err(err) => status_cb.set_text(&format!("Erro ao salvar no cofre local: {err}")),
-                            },
-                            Err(err) => status_cb.set_text(&format!("KWallet indisponível: {err}")),
+                        let msg = {
+                            let mut st = st_m.borrow_mut();
+                            match st.ensure_vault() {
+                                Ok(vault) => match vault.merge_batch(batch) {
+                                    Ok((added, skipped)) => Some(format!(
+                                        "Backup offline concluído: {added} credenciais copiadas ({skipped} ignoradas)."
+                                    )),
+                                    Err(err) => {
+                                        status_cb.set_text(&format!("Erro ao salvar no cofre local: {err}"));
+                                        None
+                                    }
+                                },
+                                Err(err) => {
+                                    status_cb.set_text(&format!("KWallet indisponível: {err}"));
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(text) = msg {
+                            status_cb.set_text(&text);
+                            if let Some(pop) = pop_cb.borrow().as_ref() {
+                                pop("");
+                            }
                         }
                         gtk::glib::ControlFlow::Break
                     }
@@ -694,6 +766,8 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         let list_box = list_box.clone();
         let status_banner = status_banner.clone();
         let search_ref = search_entry.clone();
+        let autofill_local = on_autofill.clone();
+        let win_local = win.clone();
         Rc::new(move |query: &str| {
             while let Some(child) = list_box.first_child() {
                 list_box.remove(&child);
@@ -779,6 +853,22 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
                             }
                         });
 
+                        let fill_btn = gtk::Button::with_label("Preencher");
+                        fill_btn.add_css_class("suggested-action");
+                        fill_btn.set_valign(gtk::Align::Center);
+                        fill_btn.set_tooltip_text(Some("Preencher usuário e senha na aba ativa"));
+                        {
+                            let u_val = entry.username.clone();
+                            let p_val = entry.password.clone();
+                            let af = autofill_local.clone();
+                            let wc = win_local.clone();
+                            fill_btn.connect_clicked(move |_| {
+                                af(u_val.clone(), p_val.clone());
+                                wc.close();
+                            });
+                        }
+
+                        row.add_suffix(&fill_btn);
                         row.add_suffix(&copy_user_btn);
                         row.add_suffix(&copy_pw_btn);
                         row.add_suffix(&del_btn);
@@ -789,6 +879,7 @@ pub fn show_passwords_dialog(parent: &adw::ApplicationWindow, state: SharedState
         })
     };
 
+    *populate_slot.borrow_mut() = Some(populate.clone());
     populate("");
 
     {

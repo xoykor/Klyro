@@ -269,17 +269,23 @@ mod backend {
     }
 
     fn resolve_cef_runtime_dir() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-            && dir.join("libcef.so").is_file()
-        {
-            return dir.to_path_buf();
-        }
         if let Ok(cef_path) = std::env::var("CEF_PATH") {
             let p = PathBuf::from(&cef_path);
             if p.join("libcef.so").is_file() {
                 return p;
             }
+        }
+        // Prioriza o pacote oficial `extra/cef` do sistema (atualiza pelo `pacman -Syu`,
+        // já com codecs H.264/AAC e CFI ativado).
+        let system_cef = PathBuf::from("/usr/lib/cef");
+        if system_cef.join("libcef.so").is_file() {
+            return system_cef;
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+            && dir.join("libcef.so").is_file()
+        {
+            return dir.to_path_buf();
         }
         std::env::var_os("HOME")
             .map(|h| PathBuf::from(h).join(".local/share/cef"))
@@ -2013,6 +2019,11 @@ impl CefHost {
         let cef_dir = std::env::var("CEF_PATH")
             .ok()
             .map(std::path::PathBuf::from)
+            .filter(|p| p.join("libcef.so").is_file())
+            .or_else(|| {
+                let sys = std::path::PathBuf::from("/usr/lib/cef");
+                sys.join("libcef.so").is_file().then_some(sys)
+            })
             .or_else(|| {
                 std::env::var_os("HOME")
                     .map(|h| std::path::PathBuf::from(h).join(".local/share/cef"))
@@ -2437,6 +2448,52 @@ impl CefHost {
             }
         }
         let _ = tab_id;
+    }
+
+    /// Preenche automaticamente o formulário de login visível na aba ativa.
+    pub fn autofill_credentials(&self, tab_id: TabId, username: &str, password: &str) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplFrame};
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(frame) = browser.main_frame()
+                && let (Ok(u_json), Ok(p_json)) = (
+                    serde_json::to_string(username),
+                    serde_json::to_string(password),
+                )
+            {
+                let js = format!(
+                    r#"(()=>{{
+const user={u_json},pass={p_json};
+const setVal=(el,v)=>{{
+  if(!el)return;
+  const proto=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
+  if(proto&&proto.set)proto.set.call(el,v);else el.value=v;
+  el.dispatchEvent(new Event('input',{{bubbles:true}}));
+  el.dispatchEvent(new Event('change',{{bubbles:true}}));
+}};
+const isVis=(el)=>{{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(el).visibility!=='hidden';}};
+const pws=[...document.querySelectorAll('input[type="password"]')].filter(isVis);
+const pw=pws[0]||document.querySelector('input[type="password"]');
+if(pw){{setVal(pw,pass);}}
+const scope=(pw&&pw.form)||document;
+const users=[...scope.querySelectorAll('input[type="email"],input[name*="user" i],input[name*="email" i],input[name*="login" i],input[autocomplete="username"],input[type="text"],input[type="tel"]')].filter(isVis);
+let uEl=users.find(el=>el.type==='email'||el.autocomplete==='username')||users[0];
+if(!uEl&&pw){{
+  const all=[...scope.querySelectorAll('input')].filter(isVis);
+  const idx=all.indexOf(pw);
+  for(let i=idx-1;i>=0;i--){{const t=(all[i].type||'text').toLowerCase();if(t==='text'||t==='email'||t==='tel'){{uEl=all[i];break;}}}}
+}}
+if(uEl&&user){{setVal(uEl,user);}}
+}})();"#
+                );
+                let code = cef::CefString::from(js.as_str());
+                let script_url = cef::CefString::from("klyro://autofill");
+                frame.execute_java_script(Some(&code), Some(&script_url), 0);
+            }
+        }
+        let _ = (tab_id, username, password);
     }
 
     pub fn set_viewport_rect(&self, rect: ViewportRect) {

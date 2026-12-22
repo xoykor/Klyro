@@ -393,8 +393,17 @@ fn filter_entries_for_origin(entries: Vec<BitwardenEntry>, page_origin: &str) ->
         .collect()
 }
 
+fn ensure_safe_item_id(id: &str) -> Result<()> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        bail!("ID de item Bitwarden inválido.");
+    }
+    Ok(())
+}
+
 /// Busca a senha de uma entrada específica sob demanda (evita manter senhas residentes na RAM).
 pub fn bitwarden_get_password(id: &str) -> Result<String> {
+    ensure_safe_item_id(id)?;
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
             let out = Command::new("rbw")
@@ -411,7 +420,7 @@ pub fn bitwarden_get_password(id: &str) -> Result<String> {
         }
         BitwardenBackend::Bw => {
             let out = bw_command()
-                .args(["get", "password", "--", id])
+                .args(["get", "password", id])
                 .output()
                 .context("Falha ao executar bw get password")?;
             let stdout = Zeroizing::new(out.stdout);
@@ -426,8 +435,9 @@ pub fn bitwarden_get_password(id: &str) -> Result<String> {
     }
 }
 
-/// Busca os detalhes completos (usuário, senha e URIs) de um item `rbw` via JSON (`--raw`).
+/// Busca os detalhes completos (usuário, senha e URIs) de um item `rbw` ou `bw`.
 pub fn bitwarden_get_secret(id: &str) -> Result<BitwardenSecret> {
+    ensure_safe_item_id(id)?;
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
             let out = Command::new("rbw")
@@ -442,7 +452,7 @@ pub fn bitwarden_get_secret(id: &str) -> Result<BitwardenSecret> {
         }
         BitwardenBackend::Bw => {
             let out = bw_command()
-                .args(["get", "item", "--", id])
+                .args(["get", "item", id])
                 .output()
                 .context("Falha ao executar bw get item")?;
             let stdout = Zeroizing::new(out.stdout);
@@ -455,16 +465,59 @@ pub fn bitwarden_get_secret(id: &str) -> Result<BitwardenSecret> {
     }
 }
 
+/// Lista todos os logins com suas senhas (no `bw`, em uma única chamada `bw list items`).
+pub fn bitwarden_list_secrets() -> Result<Vec<BitwardenSecret>> {
+    match BitwardenBackend::detect() {
+        BitwardenBackend::Bw => {
+            let out = bw_command()
+                .args(["list", "items"])
+                .output()
+                .context("Falha ao executar bw list items")?;
+            let stdout = Zeroizing::new(out.stdout);
+            if !out.status.success() {
+                bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            let items: Vec<BwItem> =
+                serde_json::from_slice(&stdout).context("JSON inválido de bw list items")?;
+            Ok(items
+                .into_iter()
+                .filter_map(|i| {
+                    let login = i.login?;
+                    Some(BitwardenSecret {
+                        id: i.id,
+                        name: i.name,
+                        username: login.username.unwrap_or_default(),
+                        password: login.password.unwrap_or_default(),
+                        uris: login
+                            .uris
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|u| u.uri)
+                            .collect(),
+                    })
+                })
+                .collect())
+        }
+        BitwardenBackend::Rbw => {
+            let entries = bitwarden_list("")?;
+            let mut out = Vec::with_capacity(entries.len());
+            for e in entries {
+                if let Ok(sec) = bitwarden_get_secret(&e.id) {
+                    out.push(sec);
+                }
+            }
+            Ok(out)
+        }
+        BitwardenBackend::None => bail!("Instale o cliente `rbw` (ex.: sudo pacman -S rbw)."),
+    }
+}
+
 /// Copia todas as entradas de login do Bitwarden desbloqueado para o cofre local KWallet (backup offline).
 pub fn import_bitwarden_into_local_vault(vault: &mut PasswordVault) -> Result<(usize, usize)> {
-    let entries = bitwarden_list("")?;
+    let secrets = bitwarden_list_secrets()?;
     let mut added = 0usize;
     let mut skipped = 0usize;
-    for entry in entries {
-        let Ok(secret) = bitwarden_get_secret(&entry.id) else {
-            skipped += 1;
-            continue;
-        };
+    for secret in secrets {
         if secret.password.is_empty() {
             skipped += 1;
             continue;
