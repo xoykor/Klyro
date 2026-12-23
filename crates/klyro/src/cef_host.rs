@@ -431,6 +431,7 @@ mod backend {
         pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         next_perm_id: Arc<AtomicU64>,
         video_speeds: Arc<Mutex<HashMap<TabId, f64>>>,
+        pending_dead_key: Arc<Mutex<Option<klyro_core::DeadKey>>>,
     }
 
     wrap_life_span_handler! {
@@ -1527,6 +1528,22 @@ if(!window.__klyroSpeedHooked){{
         Some(100)
     }
 
+    fn send_composed_char(browser: &Browser, ch: char, focus_on_editable_field: i32) {
+        let Some(host) = browser.host() else { return };
+        let key_ev = KeyEvent {
+            size: std::mem::size_of::<KeyEvent>(),
+            type_: KeyEventType::CHAR,
+            modifiers: 0,
+            windows_key_code: ch as i32,
+            native_key_code: 0,
+            is_system_key: 0,
+            character: ch as u16,
+            unmodified_character: ch as u16,
+            focus_on_editable_field,
+        };
+        host.send_key_event(Some(&key_ev));
+    }
+
     wrap_keyboard_handler! {
         struct KlyroKeyboard {
             shared: TabShared,
@@ -1546,24 +1563,117 @@ if(!window.__klyroSpeedHooked){{
                 if ev.type_ != KeyEventType::RAWKEYDOWN {
                     return 0;
                 }
+                const CAPS_ON: u32 = 1; // CEF_EVENTFLAG_CAPS_LOCK_ON
+                const SHIFT_DOWN: u32 = 2; // CEF_EVENTFLAG_SHIFT_DOWN
                 const CTRL_DOWN: u32 = 4; // CEF_EVENTFLAG_CONTROL_DOWN
                 const ALT_DOWN: u32 = 8; // CEF_EVENTFLAG_ALT_DOWN
-                if (ev.modifiers & CTRL_DOWN) == 0 || (ev.modifiers & ALT_DOWN) != 0 {
+                const ALTGR_DOWN: u32 = 2048; // CEF_EVENTFLAG_ALTGR_DOWN
+
+                if (ev.modifiers & (CTRL_DOWN | ALT_DOWN)) != 0 {
+                    if let Ok(mut pending) = self.shared.pending_dead_key.lock() {
+                        *pending = None;
+                    }
+                    if (ev.modifiers & CTRL_DOWN) == 0 || (ev.modifiers & ALT_DOWN) != 0 {
+                        return 0;
+                    }
+                    let percent = match ev.windows_key_code {
+                        0xBB | 0x6B => apply_zoom_delta(browser, 1),  // Ctrl + / = / Numpad +
+                        0xBD | 0x6D => apply_zoom_delta(browser, -1), // Ctrl - / Numpad -
+                        0x30 | 0x60 => apply_zoom_reset(browser),     // Ctrl 0 / Numpad 0
+                        _ => return 0,
+                    };
+                    if let Some(p) = percent {
+                        let _ = self.shared.tx.send(BrowserEvent::ZoomChanged {
+                            tab_id: self.shared.tab_id,
+                            percent: p,
+                        });
+                    }
+                    return 1;
+                }
+
+                // Composição manual de teclas mortas (dead keys) para acentos PT-BR sob CEF sem GTK.
+                let level = (i32::from((ev.modifiers & ALTGR_DOWN) != 0) << 1)
+                    | i32::from((ev.modifiers & SHIFT_DOWN) != 0);
+                let keysym =
+                    x11::keycode_to_keysym(get_xdisplay().cast(), ev.native_key_code, level);
+
+                let maybe_pending = self
+                    .shared
+                    .pending_dead_key
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g);
+
+                if let Some(pending) = maybe_pending {
+                    if klyro_core::is_x11_modifier_keysym(keysym) {
+                        return 0;
+                    }
+                    if let Ok(mut guard) = self.shared.pending_dead_key.lock() {
+                        *guard = None;
+                    }
+                    if let Some(second) = klyro_core::DeadKey::from_x11_keysym(keysym) {
+                        if second == pending {
+                            send_composed_char(
+                                browser,
+                                pending.standalone(),
+                                ev.focus_on_editable_field,
+                            );
+                        } else {
+                            send_composed_char(
+                                browser,
+                                pending.standalone(),
+                                ev.focus_on_editable_field,
+                            );
+                            if let Ok(mut guard) = self.shared.pending_dead_key.lock() {
+                                *guard = Some(second);
+                            }
+                        }
+                        return 1;
+                    }
+
+                    let base_ch = char::from_u32(ev.character as u32)
+                        .filter(|c| !c.is_control())
+                        .or_else(|| {
+                            let ch = klyro_core::x11_keysym_to_char(keysym)?;
+                            if (ev.modifiers & CAPS_ON) != 0
+                                && (ev.modifiers & SHIFT_DOWN) == 0
+                                && ch.is_ascii_lowercase()
+                            {
+                                Some(ch.to_ascii_uppercase())
+                            } else if (ev.modifiers & CAPS_ON) != 0
+                                && (ev.modifiers & SHIFT_DOWN) != 0
+                                && ch.is_ascii_uppercase()
+                            {
+                                Some(ch.to_ascii_lowercase())
+                            } else {
+                                Some(ch)
+                            }
+                        });
+
+                    if let Some(ch) = base_ch {
+                        if let Some(composed) = klyro_core::compose_dead_key(pending, ch) {
+                            send_composed_char(browser, composed, ev.focus_on_editable_field);
+                        } else {
+                            send_composed_char(
+                                browser,
+                                pending.standalone(),
+                                ev.focus_on_editable_field,
+                            );
+                            send_composed_char(browser, ch, ev.focus_on_editable_field);
+                        }
+                        return 1;
+                    }
                     return 0;
                 }
-                let percent = match ev.windows_key_code {
-                    0xBB | 0x6B => apply_zoom_delta(browser, 1),  // Ctrl + / = / Numpad +
-                    0xBD | 0x6D => apply_zoom_delta(browser, -1), // Ctrl - / Numpad -
-                    0x30 | 0x60 => apply_zoom_reset(browser),     // Ctrl 0 / Numpad 0
-                    _ => return 0,
-                };
-                if let Some(p) = percent {
-                    let _ = self.shared.tx.send(BrowserEvent::ZoomChanged {
-                        tab_id: self.shared.tab_id,
-                        percent: p,
-                    });
+
+                if let Some(dead) = klyro_core::DeadKey::from_x11_keysym(keysym) {
+                    if let Ok(mut guard) = self.shared.pending_dead_key.lock() {
+                        *guard = Some(dead);
+                    }
+                    return 1;
                 }
-                1
+
+                0
             }
         }
     }
@@ -1948,6 +2058,7 @@ if(!window.__klyroSpeedHooked){{
                 pending_permissions: Arc::clone(&self.pending_permissions),
                 next_perm_id: Arc::clone(&self.next_perm_id),
                 video_speeds: Arc::clone(&self.video_speeds),
+                pending_dead_key: Arc::new(Mutex::new(None)),
             };
 
             let mut client = KlyroClient::new(

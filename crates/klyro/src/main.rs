@@ -89,6 +89,13 @@ fn main() {
         }
     }
 
+    // Garante suporte a teclas mortas (acentos PT-BR: á, é, ã, ç...) no GTK4 sob KDE Wayland sem IBus/Fcitx.
+    if std::env::var_os("GTK_IM_MODULE").is_none() {
+        unsafe {
+            std::env::set_var("GTK_IM_MODULE", "simple");
+        }
+    }
+
     let cli_urls = collect_cli_urls();
     let app = adw::Application::builder()
         .application_id("br.klyro.Browser")

@@ -9,6 +9,7 @@ pub mod adblock_engine;
 pub mod bitwarden;
 pub mod cef_flags;
 pub mod config;
+pub mod dead_keys;
 pub mod firefox_import;
 pub mod storage;
 pub mod tabs;
@@ -26,6 +27,7 @@ pub use bitwarden::{
 };
 pub use cef_flags::{build_cef_switches, detect_system_scale_factor};
 pub use config::{KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};
+pub use dead_keys::{DeadKey, compose_dead_key, is_x11_modifier_keysym, x11_keysym_to_char};
 pub use firefox_import::{
     FirefoxImportSummary, FirefoxProfile, HELPER_FLAG_READ_FF_LOGINS, discover_firefox_profiles,
     import_bookmarks_from_profile, import_history_from_profile, import_passwords_from_csv,

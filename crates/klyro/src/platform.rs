@@ -118,6 +118,12 @@ pub mod x11 {
         ) -> std::os::raw::c_int;
         fn XSync(display: *mut Display, discard: std::os::raw::c_int) -> std::os::raw::c_int;
         fn XFlush(display: *mut Display) -> std::os::raw::c_int;
+        fn XkbKeycodeToKeysym(
+            display: *mut Display,
+            kc: std::os::raw::c_uchar,
+            group: std::os::raw::c_int,
+            level: std::os::raw::c_int,
+        ) -> std::os::raw::c_ulong;
     }
 
     /// Cria um container filho de 24 bits (visual padrão da tela) dentro da janela GTK4 de 32 bits.
@@ -217,5 +223,13 @@ pub mod x11 {
             XSetInputFocus(display, win as Window, REVERT_TO_PARENT, CURRENT_TIME);
             XFlush(display);
         }
+    }
+
+    /// Converte um keycode X11 em keysym usando o mapa XKB ativo.
+    pub fn keycode_to_keysym(display: *mut c_void, keycode: i32, level: i32) -> u64 {
+        if display.is_null() || keycode <= 0 || keycode > 255 {
+            return 0;
+        }
+        unsafe { XkbKeycodeToKeysym(display, keycode as u8, 0, level) as u64 }
     }
 }

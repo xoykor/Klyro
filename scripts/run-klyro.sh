@@ -26,6 +26,9 @@ fi
 # X11/XWayland permite embedding windowed zero-copy na GPU (evita memcpy de frames na CPU).
 export GDK_BACKEND=x11
 
+# Garante teclas mortas (acentos PT-BR: á, é, ã, ç...) nos inputs GTK4 sem IBus/Fcitx.
+export GTK_IM_MODULE="${GTK_IM_MODULE:-simple}"
+
 # Aceleração de vídeo por hardware (AMD Radeon RX 6700 XT / radeonsi).
 export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}"
 
