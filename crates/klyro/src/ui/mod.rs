@@ -827,6 +827,7 @@ pub fn build_window(
         let url_box = url_box.clone();
         let star_btn = star_btn.clone();
         let bookmarks_bar_ref = bookmarks_bar.clone();
+        let rb_bm_ref = rebuild_bookmarks_ref.clone();
         let shield_btn = shield_btn.clone();
         let suppress_ac = suppress_ac.clone();
         let url_focused = url_focused.clone();
@@ -912,7 +913,13 @@ pub fn build_window(
                 }
                 star_btn.set_visible(!is_internal && !is_blank);
                 star_btn.set_sensitive(!is_internal && !is_blank);
-                bookmarks_bar_ref.set_visible(is_blank && !is_internal);
+                let show_bm = is_blank && !is_internal;
+                if show_bm && !bookmarks_bar_ref.is_visible()
+                    && let Some(rb) = rb_bm_ref.borrow().clone()
+                {
+                    rb();
+                }
+                bookmarks_bar_ref.set_visible(show_bm);
 
                 let is_https = tab.url.starts_with("https://");
                 let host_opt = extract_host(&tab.url);
@@ -3073,7 +3080,6 @@ pub fn build_window(
         let open_ext_dl = open_external_url.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         let favicons = favicons.clone();
-        let bookmarks_bar_pump = bookmarks_bar.clone();
         let rebuild_bm_pump = rebuild_bookmarks_bar.clone();
         let ac_pending_icons = ac_pending_icons.clone();
         let bg_pulse_tabs = bg_pulse_tabs.clone();
@@ -3119,9 +3125,7 @@ pub fn build_window(
 
             let mut need_rebuild = favicons.borrow_mut().poll_ready();
             if need_rebuild {
-                if bookmarks_bar_pump.is_visible() {
-                    rebuild_bm_pump();
-                }
+                rebuild_bm_pump();
                 let mut pending = ac_pending_icons.borrow_mut();
                 if !pending.is_empty() {
                     let mut fav = favicons.borrow_mut();

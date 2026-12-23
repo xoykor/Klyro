@@ -190,43 +190,78 @@ impl FaviconCache {
                 .build();
             let agent = ureq::Agent::new_with_config(cfg);
 
-            let try_fetch = |url: &str| -> Option<Vec<u8>> {
-                if !is_safe_public_favicon_url(url) {
-                    return None;
-                }
-                let resp = agent.get(url).header("User-Agent", "Klyro/0.1").call().ok()?;
-                if let Some(ct) = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    let ct_l = ct.to_ascii_lowercase();
-                    if ct_l.starts_with("text/")
-                        || ct_l.contains("json")
-                        || ct_l.contains("xml") && !ct_l.contains("svg")
-                    {
+            let try_fetch = |start_url: &str| -> Option<Vec<u8>> {
+                let mut current_url = start_url.to_string();
+                for _hop in 0..4 {
+                    if !is_safe_public_favicon_url(&current_url) {
                         return None;
                     }
+                    let resp = agent
+                        .get(&current_url)
+                        .header("User-Agent", "Klyro/0.1")
+                        .call()
+                        .ok()?;
+                    let status = resp.status().as_u16();
+                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        let loc = resp
+                            .headers()
+                            .get("location")
+                            .and_then(|v| v.to_str().ok())?;
+                        let next = url::Url::parse(&current_url)
+                            .ok()?
+                            .join(loc)
+                            .ok()?
+                            .to_string();
+                        current_url = next;
+                        continue;
+                    }
+                    if !(200..300).contains(&status) {
+                        return None;
+                    }
+                    if let Some(ct) = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        let ct_l = ct.to_ascii_lowercase();
+                        if ct_l.starts_with("text/")
+                            || ct_l.contains("json")
+                            || ct_l.contains("xml") && !ct_l.contains("svg")
+                        {
+                            return None;
+                        }
+                    }
+                    let mut buf = Vec::new();
+                    resp.into_body()
+                        .into_reader()
+                        .take(256 * 1024)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    if buf.len() < 16 {
+                        return None;
+                    }
+                    // Evita salvar HTML de soft-404 como favicon.
+                    let head = &buf[..buf.len().min(32)];
+                    let head_str = String::from_utf8_lossy(head).to_ascii_lowercase();
+                    if head_str.contains("<!doctype") || head_str.contains("<html") {
+                        return None;
+                    }
+                    return Some(buf);
                 }
-                let mut buf = Vec::new();
-                resp.into_body()
-                    .into_reader()
-                    .take(256 * 1024)
-                    .read_to_end(&mut buf)
-                    .ok()?;
-                if buf.len() < 16 {
-                    return None;
-                }
-                // Evita salvar HTML de soft-404 como favicon.
-                let head = &buf[..buf.len().min(32)];
-                let head_str = String::from_utf8_lossy(head).to_ascii_lowercase();
-                if head_str.contains("<!doctype") || head_str.contains("<html") {
-                    return None;
-                }
-                Some(buf)
+                None
             };
 
-            let data = try_fetch(&dl_bg);
+            let data = try_fetch(&dl_bg).or_else(|| {
+                let host_l = host_bg.to_ascii_lowercase();
+                if host_l.ends_with(".local")
+                    || host_l == "localhost"
+                    || host_l.parse::<std::net::IpAddr>().is_ok()
+                {
+                    return None;
+                }
+                let fallback = format!("https://www.google.com/s2/favicons?domain={host_l}&sz=32");
+                try_fetch(&fallback)
+            });
             if let Some(ref bytes) = data {
                 let tmp = disk_path.with_extension("tmp");
                 if fs::write(&tmp, bytes).is_ok() {
