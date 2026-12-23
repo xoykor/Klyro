@@ -2,6 +2,25 @@ use klyro_core::{AdblockEngine, KlyroConfig, KlyroPaths, TabId, ThemeMode, build
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+/// Atalhos de navegação encaminhados do CEF para a interface GTK4 quando o viewport tem foco X11.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserShortcut {
+    CloseTab,
+    NewTab,
+    NewIncognitoTab,
+    ReopenClosedTab,
+    FocusUrlBar,
+    Reload,
+    ToggleBookmark,
+    ToggleSidebar,
+    OpenHistory,
+    OpenDownloads,
+    OpenDevTools,
+    OpenPasswords,
+    VideoSpeedDown,
+    VideoSpeedUp,
+}
+
 /// Eventos emitidos pelo motor CEF (Chromium) para a interface nativa GTK4.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -11,6 +30,7 @@ pub enum BrowserEvent {
     FaviconChanged { tab_id: TabId, icon_url: String },
     AudioStateChanged { tab_id: TabId, is_audible: bool },
     ZoomChanged { tab_id: TabId, percent: u32 },
+    ShortcutRequested(BrowserShortcut),
     LoadingChanged { tab_id: TabId, is_loading: bool, can_back: bool, can_forward: bool },
     BlockedCountChanged { tab_id: TabId, count: u64 },
     NewTabRequested { url: String, incognito: bool, activate: bool },
@@ -1581,15 +1601,36 @@ if(!window.__klyroSpeedHooked){{
                 const ALT_DOWN: u32 = 8; // CEF_EVENTFLAG_ALT_DOWN
                 const ALTGR_DOWN: u32 = 2048; // CEF_EVENTFLAG_ALTGR_DOWN
 
-                if (ev.modifiers & (CTRL_DOWN | ALT_DOWN)) != 0 {
+                let ctrl = (ev.modifiers & CTRL_DOWN) != 0;
+                let alt = (ev.modifiers & ALT_DOWN) != 0;
+                let shift = (ev.modifiers & SHIFT_DOWN) != 0;
+
+                if ctrl || alt {
                     if let Ok(mut pending) = self.shared.pending_dead_key.lock() {
                         *pending = None;
                     }
-                    if ev.type_ != KeyEventType::RAWKEYDOWN
-                        || (ev.modifiers & CTRL_DOWN) == 0
-                        || (ev.modifiers & ALT_DOWN) != 0
-                    {
+                    if ev.type_ != KeyEventType::RAWKEYDOWN || !ctrl || alt {
                         return 0;
+                    }
+                    let shortcut = match (shift, ev.windows_key_code) {
+                        (false, 0x57) => Some(BrowserShortcut::CloseTab),
+                        (false, 0x54) => Some(BrowserShortcut::NewTab),
+                        (true, 0x54) => Some(BrowserShortcut::ReopenClosedTab),
+                        (true, 0x4E) => Some(BrowserShortcut::NewIncognitoTab),
+                        (false, 0x4C) => Some(BrowserShortcut::FocusUrlBar),
+                        (false, 0x52) => Some(BrowserShortcut::Reload),
+                        (false, 0x44) => Some(BrowserShortcut::ToggleBookmark),
+                        (false, 0x42) => Some(BrowserShortcut::ToggleSidebar),
+                        (false, 0x48) => Some(BrowserShortcut::OpenHistory),
+                        (false, 0x4A) => Some(BrowserShortcut::OpenDownloads),
+                        (true, 0x50) => Some(BrowserShortcut::OpenPasswords),
+                        (false, 0xDB) => Some(BrowserShortcut::VideoSpeedDown),
+                        (false, 0xDD) => Some(BrowserShortcut::VideoSpeedUp),
+                        _ => None,
+                    };
+                    if let Some(sc) = shortcut {
+                        let _ = self.shared.tx.send(BrowserEvent::ShortcutRequested(sc));
+                        return 1;
                     }
                     let percent = match ev.windows_key_code {
                         0xBB | 0x6B => apply_zoom_delta(browser, 1),  // Ctrl + / = / Numpad +
@@ -1604,6 +1645,21 @@ if(!window.__klyroSpeedHooked){{
                         });
                     }
                     return 1;
+                }
+
+                if ev.type_ == KeyEventType::RAWKEYDOWN && !shift {
+                    let shortcut = match ev.windows_key_code {
+                        0x74 => Some(BrowserShortcut::Reload),       // F5
+                        0x7B => Some(BrowserShortcut::OpenDevTools), // F12
+                        _ => None,
+                    };
+                    if let Some(sc) = shortcut {
+                        if let Ok(mut pending) = self.shared.pending_dead_key.lock() {
+                            *pending = None;
+                        }
+                        let _ = self.shared.tx.send(BrowserEvent::ShortcutRequested(sc));
+                        return 1;
+                    }
                 }
 
                 // Composição manual de teclas mortas (dead keys) para acentos PT-BR sob CEF sem GTK.

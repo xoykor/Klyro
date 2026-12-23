@@ -6,7 +6,7 @@ mod favicons;
 pub mod state;
 mod theme_store;
 
-use crate::cef_host::{CefHost, ViewportRect};
+use crate::cef_host::{BrowserShortcut, CefHost, ViewportRect};
 use crate::platform::extract_xid;
 use adw::prelude::*;
 use favicons::FaviconCache;
@@ -2811,9 +2811,8 @@ pub fn build_window(
         });
     }
 
-    // Atalhos de teclado essenciais
-    let key_ctrl = gtk::EventControllerKey::new();
-    {
+    // Atalhos de teclado essenciais (compartilhados entre GTK4 e eventos encaminhados pelo CEF)
+    let handle_shortcut: Rc<dyn Fn(BrowserShortcut)> = {
         let state = state.clone();
         let cef_host = cef_host.clone();
         let viewport = viewport.clone();
@@ -2826,10 +2825,128 @@ pub fn build_window(
         let refresh = refresh_viewport_info.clone();
         let rebuild_bm_key = rebuild_bookmarks_bar.clone();
         let settings_refresh_key = settings_tab_view.refresh_all.clone();
-        let zoom_btn = zoom_btn.clone();
         let tab_speeds_key = tab_video_speeds.clone();
         let update_speed_key = update_speed_ui.clone();
         let close_tab_key = close_tab_with_freeze.clone();
+
+        Rc::new(move |shortcut| match shortcut {
+            BrowserShortcut::VideoSpeedDown => {
+                if let Some(id) = state.borrow().tabs.active_id() {
+                    let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
+                    update_speed_key(id, (cur - 0.1).max(0.1));
+                }
+            }
+            BrowserShortcut::VideoSpeedUp => {
+                if let Some(id) = state.borrow().tabs.active_id() {
+                    let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
+                    update_speed_key(id, (cur + 0.1).min(6.0));
+                }
+            }
+            BrowserShortcut::ToggleBookmark => {
+                let changed = {
+                    let st = state.borrow();
+                    if let Some(tab) = st.tabs.active_tab()
+                        && !is_internal_url(&tab.url)
+                        && !tab.url.is_empty()
+                        && tab.url != "about:blank"
+                    {
+                        if st.storage.is_bookmarked(&tab.url) {
+                            let _ = st.storage.remove_bookmark(&tab.url);
+                        } else {
+                            let _ = st.storage.add_bookmark(
+                                &tab.url,
+                                tab.display_title(),
+                                "Barra de favoritos",
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    rebuild_bm_key();
+                    settings_refresh_key();
+                    refresh();
+                }
+            }
+            BrowserShortcut::FocusUrlBar => {
+                grab_url(true);
+            }
+            BrowserShortcut::NewTab => {
+                create_new_tab(false);
+            }
+            BrowserShortcut::ReopenClosedTab => {
+                let reopened = {
+                    let mut s = state.borrow_mut();
+                    let id = s.tabs.reopen_last_closed();
+                    s.persist_session();
+                    id.and_then(|id| s.tabs.get(id).map(|t| (id, t.url.clone(), t.incognito)))
+                };
+                if let Some((id, u, incog)) = reopened {
+                    let xid = extract_xid(&viewport);
+                    let mut h = cef_host.borrow_mut();
+                    if is_blank_or_internal(&u) {
+                        h.set_active_tab(id);
+                        h.release_focus_to_gtk(xid);
+                    } else {
+                        h.ensure_browser(id, &u, incog, xid);
+                        h.set_active_tab(id);
+                    }
+                }
+                rebuild();
+            }
+            BrowserShortcut::NewIncognitoTab => {
+                create_new_tab(true);
+            }
+            BrowserShortcut::CloseTab => {
+                if let Some(id) = state.borrow().tabs.active_id() {
+                    close_tab_key(id);
+                }
+            }
+            BrowserShortcut::ToggleSidebar => {
+                toggle_sidebar();
+            }
+            BrowserShortcut::Reload => {
+                if let Some(id) = state.borrow().tabs.active_id() {
+                    cef_host.borrow().reload(id);
+                }
+            }
+            BrowserShortcut::OpenDevTools => {
+                if let Some(id) = state.borrow().tabs.active_id() {
+                    cef_host.borrow().open_devtools(id);
+                }
+            }
+            BrowserShortcut::OpenHistory => {
+                open_int("history");
+            }
+            BrowserShortcut::OpenDownloads => {
+                open_int("downloads");
+            }
+            BrowserShortcut::OpenPasswords => {
+                let st_af = state.clone();
+                let host_af = cef_host.clone();
+                dialogs::show_passwords_dialog(
+                    &win,
+                    state.clone(),
+                    Rc::new(move |user, pw| {
+                        if let Some(id) = st_af.borrow().tabs.active_id() {
+                            let h = host_af.borrow();
+                            h.autofill_credentials(id, &user, &pw);
+                            h.focus_browser(id);
+                        }
+                    }),
+                );
+            }
+        })
+    };
+
+    let key_ctrl = gtk::EventControllerKey::new();
+    {
+        let state = state.clone();
+        let cef_host = cef_host.clone();
+        let zoom_btn = zoom_btn.clone();
+        let handle_sc = handle_shortcut.clone();
 
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
@@ -2867,127 +2984,61 @@ pub fn build_window(
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::bracketleft) => {
-                    if let Some(id) = state.borrow().tabs.active_id() {
-                        let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
-                        update_speed_key(id, (cur - 0.1).max(0.1));
-                    }
+                    handle_sc(BrowserShortcut::VideoSpeedDown);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::bracketright) => {
-                    if let Some(id) = state.borrow().tabs.active_id() {
-                        let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
-                        update_speed_key(id, (cur + 0.1).min(6.0));
-                    }
+                    handle_sc(BrowserShortcut::VideoSpeedUp);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::d) | (true, false, gtk::gdk::Key::D) => {
-                    let changed = {
-                        let st = state.borrow();
-                        if let Some(tab) = st.tabs.active_tab()
-                            && !is_internal_url(&tab.url)
-                            && !tab.url.is_empty()
-                            && tab.url != "about:blank"
-                        {
-                            if st.storage.is_bookmarked(&tab.url) {
-                                let _ = st.storage.remove_bookmark(&tab.url);
-                            } else {
-                                let _ = st.storage.add_bookmark(
-                                    &tab.url,
-                                    tab.display_title(),
-                                    "Barra de favoritos",
-                                );
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if changed {
-                        rebuild_bm_key();
-                        settings_refresh_key();
-                        refresh();
-                    }
+                    handle_sc(BrowserShortcut::ToggleBookmark);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::l) | (true, false, gtk::gdk::Key::L) => {
-                    grab_url(true);
+                    handle_sc(BrowserShortcut::FocusUrlBar);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::t) | (true, false, gtk::gdk::Key::T) => {
-                    create_new_tab(false);
+                    handle_sc(BrowserShortcut::NewTab);
                     gtk::glib::Propagation::Stop
                 }
                 (true, true, gtk::gdk::Key::T) | (true, true, gtk::gdk::Key::t) => {
-                    let reopened = {
-                        let mut s = state.borrow_mut();
-                        let id = s.tabs.reopen_last_closed();
-                        s.persist_session();
-                        id.and_then(|id| s.tabs.get(id).map(|t| (id, t.url.clone(), t.incognito)))
-                    };
-                    if let Some((id, u, incog)) = reopened {
-                        let xid = extract_xid(&viewport);
-                        let mut h = cef_host.borrow_mut();
-                        if is_blank_or_internal(&u) {
-                            h.set_active_tab(id);
-                            h.release_focus_to_gtk(xid);
-                        } else {
-                            h.ensure_browser(id, &u, incog, xid);
-                            h.set_active_tab(id);
-                        }
-                    }
-                    rebuild();
+                    handle_sc(BrowserShortcut::ReopenClosedTab);
                     gtk::glib::Propagation::Stop
                 }
                 (true, true, gtk::gdk::Key::N) | (true, true, gtk::gdk::Key::n) => {
-                    create_new_tab(true);
+                    handle_sc(BrowserShortcut::NewIncognitoTab);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::w) | (true, false, gtk::gdk::Key::W) => {
-                    if let Some(id) = state.borrow().tabs.active_id() {
-                        close_tab_key(id);
-                    }
+                    handle_sc(BrowserShortcut::CloseTab);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::b) | (true, false, gtk::gdk::Key::B) => {
-                    toggle_sidebar();
+                    handle_sc(BrowserShortcut::ToggleSidebar);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::r)
                 | (true, false, gtk::gdk::Key::R)
                 | (false, false, gtk::gdk::Key::F5) => {
-                    if let Some(id) = state.borrow().tabs.active_id() {
-                        cef_host.borrow().reload(id);
-                    }
+                    handle_sc(BrowserShortcut::Reload);
                     gtk::glib::Propagation::Stop
                 }
                 (false, false, gtk::gdk::Key::F12) => {
-                    if let Some(id) = state.borrow().tabs.active_id() {
-                        cef_host.borrow().open_devtools(id);
-                    }
+                    handle_sc(BrowserShortcut::OpenDevTools);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::h) | (true, false, gtk::gdk::Key::H) => {
-                    open_int("history");
+                    handle_sc(BrowserShortcut::OpenHistory);
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::j) | (true, false, gtk::gdk::Key::J) => {
-                    open_int("downloads");
+                    handle_sc(BrowserShortcut::OpenDownloads);
                     gtk::glib::Propagation::Stop
                 }
                 (true, true, gtk::gdk::Key::P) | (true, true, gtk::gdk::Key::p) => {
-                    let st_af = state.clone();
-                    let host_af = cef_host.clone();
-                    dialogs::show_passwords_dialog(
-                        &win,
-                        state.clone(),
-                        Rc::new(move |user, pw| {
-                            if let Some(id) = st_af.borrow().tabs.active_id() {
-                                let h = host_af.borrow();
-                                h.autofill_credentials(id, &user, &pw);
-                                h.focus_browser(id);
-                            }
-                        }),
-                    );
+                    handle_sc(BrowserShortcut::OpenPasswords);
                     gtk::glib::Propagation::Stop
                 }
                 _ => gtk::glib::Propagation::Proceed,
@@ -3213,6 +3264,9 @@ pub fn build_window(
                             zoom_btn.set_label(&format!("{percent}%"));
                             zoom_btn.set_visible(percent != 100);
                         }
+                    }
+                    BrowserEvent::ShortcutRequested(shortcut) => {
+                        handle_shortcut(shortcut);
                     }
                     BrowserEvent::LoadingChanged {
                         tab_id,
