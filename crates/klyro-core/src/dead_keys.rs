@@ -25,6 +25,19 @@ impl DeadKey {
         }
     }
 
+    /// Reconhece caracteres combinantes Unicode enviados pelo Chromium para teclas mortas.
+    pub fn from_combining_char(code_unit: u16) -> Option<Self> {
+        match code_unit {
+            0x0300 => Some(Self::Grave),
+            0x0301 => Some(Self::Acute),
+            0x0302 => Some(Self::Circumflex),
+            0x0303 => Some(Self::Tilde),
+            0x0308 => Some(Self::Diaeresis),
+            0x0327 => Some(Self::Cedilla),
+            _ => None,
+        }
+    }
+
     /// Caractere isolado correspondente à tecla morta (usado com espaço ou repetição).
     pub fn standalone(self) -> char {
         match self {
@@ -118,6 +131,11 @@ pub fn is_x11_modifier_keysym(keysym: u64) -> bool {
     )
 }
 
+/// Indica se o virtual key code do Windows/Chromium é uma tecla modificadora pura.
+pub fn is_windows_modifier_vk(vk: i32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
 /// Converte keysyms X11 imprimíveis (Latin-1 ou Unicode) para `char`.
 pub fn x11_keysym_to_char(keysym: u64) -> Option<char> {
     if (0x0020..=0x007e).contains(&keysym) || (0x00a0..=0x00ff).contains(&keysym) {
@@ -165,5 +183,11 @@ mod tests {
         assert!(!is_x11_modifier_keysym(0x0061));
         assert_eq!(x11_keysym_to_char(0x0061), Some('a'));
         assert_eq!(x11_keysym_to_char(0x00e7), Some('ç'));
+        assert_eq!(DeadKey::from_combining_char(0x0301), Some(DeadKey::Acute));
+        assert_eq!(DeadKey::from_combining_char(0x0303), Some(DeadKey::Tilde));
+        assert_eq!(DeadKey::from_combining_char(b'a' as u16), None);
+        assert!(is_windows_modifier_vk(0x10));
+        assert!(is_windows_modifier_vk(0xA0));
+        assert!(!is_windows_modifier_vk(0xE5));
     }
 }

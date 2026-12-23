@@ -1528,20 +1528,32 @@ if(!window.__klyroSpeedHooked){{
         Some(100)
     }
 
-    fn send_composed_char(browser: &Browser, ch: char, focus_on_editable_field: i32) {
+    fn insert_composed_text(browser: &Browser, text: &str, focus_on_editable_field: i32) {
+        if focus_on_editable_field != 0
+            && let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame())
+            && let Ok(text_json) = serde_json::to_string(text)
+        {
+            let script = format!("(()=>{{document.execCommand('insertText',false,{text_json});}})();");
+            let code = CefString::from(script.as_str());
+            let script_url = CefString::from("klyro://dead-keys");
+            frame.execute_java_script(Some(&code), Some(&script_url), 0);
+            return;
+        }
         let Some(host) = browser.host() else { return };
-        let key_ev = KeyEvent {
-            size: std::mem::size_of::<KeyEvent>(),
-            type_: KeyEventType::CHAR,
-            modifiers: 0,
-            windows_key_code: ch as i32,
-            native_key_code: 0,
-            is_system_key: 0,
-            character: ch as u16,
-            unmodified_character: ch as u16,
-            focus_on_editable_field,
-        };
-        host.send_key_event(Some(&key_ev));
+        for ch in text.chars() {
+            let key_ev = KeyEvent {
+                size: std::mem::size_of::<KeyEvent>(),
+                type_: KeyEventType::CHAR,
+                modifiers: 0,
+                windows_key_code: ch as i32,
+                native_key_code: 0,
+                is_system_key: 0,
+                character: ch as u16,
+                unmodified_character: ch as u16,
+                focus_on_editable_field,
+            };
+            host.send_key_event(Some(&key_ev));
+        }
     }
 
     wrap_keyboard_handler! {
@@ -1560,7 +1572,7 @@ if(!window.__klyroSpeedHooked){{
                 let (Some(browser), Some(ev)) = (browser, event) else {
                     return 0;
                 };
-                if ev.type_ != KeyEventType::RAWKEYDOWN {
+                if ev.type_ != KeyEventType::RAWKEYDOWN && ev.type_ != KeyEventType::KEYDOWN {
                     return 0;
                 }
                 const CAPS_ON: u32 = 1; // CEF_EVENTFLAG_CAPS_LOCK_ON
@@ -1573,7 +1585,10 @@ if(!window.__klyroSpeedHooked){{
                     if let Ok(mut pending) = self.shared.pending_dead_key.lock() {
                         *pending = None;
                     }
-                    if (ev.modifiers & CTRL_DOWN) == 0 || (ev.modifiers & ALT_DOWN) != 0 {
+                    if ev.type_ != KeyEventType::RAWKEYDOWN
+                        || (ev.modifiers & CTRL_DOWN) == 0
+                        || (ev.modifiers & ALT_DOWN) != 0
+                    {
                         return 0;
                     }
                     let percent = match ev.windows_key_code {
@@ -1594,8 +1609,14 @@ if(!window.__klyroSpeedHooked){{
                 // Composição manual de teclas mortas (dead keys) para acentos PT-BR sob CEF sem GTK.
                 let level = (i32::from((ev.modifiers & ALTGR_DOWN) != 0) << 1)
                     | i32::from((ev.modifiers & SHIFT_DOWN) != 0);
-                let keysym =
-                    x11::keycode_to_keysym(get_xdisplay().cast(), ev.native_key_code, level);
+                let keysym = if ev.native_key_code > 255 {
+                    ev.native_key_code as u64
+                } else {
+                    x11::keycode_to_keysym(get_xdisplay().cast(), ev.native_key_code, level)
+                };
+                let detected_dead = klyro_core::DeadKey::from_x11_keysym(keysym)
+                    .or_else(|| klyro_core::DeadKey::from_combining_char(ev.character))
+                    .or_else(|| klyro_core::DeadKey::from_combining_char(ev.unmodified_character));
 
                 let maybe_pending = self
                     .shared
@@ -1605,28 +1626,31 @@ if(!window.__klyroSpeedHooked){{
                     .and_then(|g| *g);
 
                 if let Some(pending) = maybe_pending {
-                    if klyro_core::is_x11_modifier_keysym(keysym) {
+                    if klyro_core::is_x11_modifier_keysym(keysym)
+                        || klyro_core::is_windows_modifier_vk(ev.windows_key_code)
+                    {
                         return 0;
                     }
                     if let Ok(mut guard) = self.shared.pending_dead_key.lock() {
                         *guard = None;
                     }
-                    if let Some(second) = klyro_core::DeadKey::from_x11_keysym(keysym) {
-                        if second == pending {
-                            send_composed_char(
-                                browser,
-                                pending.standalone(),
-                                ev.focus_on_editable_field,
-                            );
-                        } else {
-                            send_composed_char(
-                                browser,
-                                pending.standalone(),
-                                ev.focus_on_editable_field,
-                            );
-                            if let Ok(mut guard) = self.shared.pending_dead_key.lock() {
-                                *guard = Some(second);
-                            }
+                    if let Some(second) = detected_dead {
+                        tracing::info!(
+                            "DeadKey double/chain: type={:?} native={} vk={} mods={} keysym=0x{keysym:x} pending={pending:?} second={second:?}",
+                            ev.type_,
+                            ev.native_key_code,
+                            ev.windows_key_code,
+                            ev.modifiers
+                        );
+                        insert_composed_text(
+                            browser,
+                            &pending.standalone().to_string(),
+                            ev.focus_on_editable_field,
+                        );
+                        if second != pending
+                            && let Ok(mut guard) = self.shared.pending_dead_key.lock()
+                        {
+                            *guard = Some(second);
                         }
                         return 1;
                     }
@@ -1652,21 +1676,38 @@ if(!window.__klyroSpeedHooked){{
 
                     if let Some(ch) = base_ch {
                         if let Some(composed) = klyro_core::compose_dead_key(pending, ch) {
-                            send_composed_char(browser, composed, ev.focus_on_editable_field);
-                        } else {
-                            send_composed_char(
+                            tracing::info!(
+                                "DeadKey composed: type={:?} native={} vk={} mods={} keysym=0x{keysym:x} dead={pending:?} editable={}",
+                                ev.type_,
+                                ev.native_key_code,
+                                ev.windows_key_code,
+                                ev.modifiers,
+                                ev.focus_on_editable_field
+                            );
+                            insert_composed_text(
                                 browser,
-                                pending.standalone(),
+                                &composed.to_string(),
                                 ev.focus_on_editable_field,
                             );
-                            send_composed_char(browser, ch, ev.focus_on_editable_field);
+                        } else {
+                            let mut out = String::with_capacity(2);
+                            out.push(pending.standalone());
+                            out.push(ch);
+                            insert_composed_text(browser, &out, ev.focus_on_editable_field);
                         }
                         return 1;
                     }
                     return 0;
                 }
 
-                if let Some(dead) = klyro_core::DeadKey::from_x11_keysym(keysym) {
+                if let Some(dead) = detected_dead {
+                    tracing::info!(
+                        "DeadKey detected: type={:?} native={} vk={} mods={} keysym=0x{keysym:x} dead={dead:?}",
+                        ev.type_,
+                        ev.native_key_code,
+                        ev.windows_key_code,
+                        ev.modifiers
+                    );
                     if let Ok(mut guard) = self.shared.pending_dead_key.lock() {
                         *guard = Some(dead);
                     }
