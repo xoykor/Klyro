@@ -95,6 +95,33 @@ mod backend {
         out
     }
 
+    pub fn open_external_protocol_url(url: &str) -> bool {
+        let trimmed = url.trim();
+        if !klyro_core::is_external_protocol_url(trimmed) {
+            return false;
+        }
+        let scheme = trimmed
+            .split_once(':')
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                tracing::info!("Protocolo externo aberto via xdg-open: {scheme}:...");
+                true
+            }
+            Err(err) => {
+                tracing::warn!("Falha ao abrir protocolo externo {scheme}: via xdg-open: {err}");
+                false
+            }
+        }
+    }
+
     fn is_safe_popup_url(url: &str) -> bool {
         let lower = url.trim().to_ascii_lowercase();
         lower.starts_with("http://")
@@ -534,7 +561,7 @@ mod backend {
                 target_url: Option<&CefString>,
                 _target_frame_name: Option<&CefString>,
                 target_disposition: WindowOpenDisposition,
-                _user_gesture: ::std::os::raw::c_int,
+                user_gesture: ::std::os::raw::c_int,
                 _popup_features: Option<&PopupFeatures>,
                 _window_info: Option<&mut WindowInfo>,
                 _client: Option<&mut Option<Client>>,
@@ -544,6 +571,16 @@ mod backend {
             ) -> ::std::os::raw::c_int {
                 if let Some(url) = target_url {
                     let url_str = url.to_string();
+                    if klyro_core::is_external_protocol_url(&url_str) {
+                        if user_gesture != 0 {
+                            open_external_protocol_url(&url_str);
+                        } else {
+                            tracing::warn!(
+                                "Bloqueado popup para protocolo externo sem gesto do usuário"
+                            );
+                        }
+                        return 1;
+                    }
                     if is_safe_popup_url(&url_str) {
                         let activate =
                             target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
@@ -1129,15 +1166,26 @@ if(!window.__klyroSpeedHooked){{
                 _browser: Option<&mut Browser>,
                 frame: Option<&mut Frame>,
                 request: Option<&mut Request>,
-                _user_gesture: ::std::os::raw::c_int,
+                user_gesture: ::std::os::raw::c_int,
                 _is_redirect: ::std::os::raw::c_int,
             ) -> ::std::os::raw::c_int {
                 let Some(req) = request else { return 0 };
-                let target = CefString::from(&req.url()).to_string().trim().to_ascii_lowercase();
+                let raw_target = CefString::from(&req.url()).to_string();
+                let target = raw_target.trim().to_ascii_lowercase();
                 let current = frame
                     .map(|f| CefString::from(&f.url()).to_string().trim().to_ascii_lowercase())
                     .unwrap_or_default();
                 let from_web = current.starts_with("http://") || current.starts_with("https://");
+                if klyro_core::is_external_protocol_url(&raw_target) {
+                    if user_gesture != 0 || !from_web {
+                        open_external_protocol_url(&raw_target);
+                    } else {
+                        tracing::warn!(
+                            "Bloqueada navegação web para protocolo externo sem gesto do usuário"
+                        );
+                    }
+                    return 1;
+                }
                 if from_web
                     && (target.starts_with("file://")
                         || target.starts_with("klyro://")
@@ -1156,8 +1204,21 @@ if(!window.__klyroSpeedHooked){{
                 _frame: Option<&mut Frame>,
                 target_url: Option<&CefString>,
                 target_disposition: WindowOpenDisposition,
-                _user_gesture: ::std::os::raw::c_int,
+                user_gesture: ::std::os::raw::c_int,
             ) -> ::std::os::raw::c_int {
+                if let Some(url) = target_url {
+                    let url_str = url.to_string();
+                    if klyro_core::is_external_protocol_url(&url_str) {
+                        if user_gesture != 0 {
+                            open_external_protocol_url(&url_str);
+                        } else {
+                            tracing::warn!(
+                                "Bloqueada aba externa para protocolo externo sem gesto do usuário"
+                            );
+                        }
+                        return 1;
+                    }
+                }
                 if target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                     || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
                     || target_disposition == WindowOpenDisposition::NEW_POPUP
@@ -2120,6 +2181,13 @@ impl CefHost {
     }
 
     pub fn navigate(&mut self, tab_id: TabId, url: &str) {
+        if klyro_core::is_external_protocol_url(url) {
+            #[cfg(feature = "cef-backend")]
+            {
+                backend::open_external_protocol_url(url);
+            }
+            return;
+        }
         #[cfg(feature = "cef-backend")]
         {
             use cef::{ImplBrowser, ImplFrame};

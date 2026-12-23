@@ -43,5 +43,5 @@ pub use themes::{
     extract_zip_from_crx, generate_theme_css, install_theme_from_archive, list_installed_themes,
     load_theme_by_id, parse_chrome_id_or_url, parse_firefox_slug_or_url, parse_hex_color,
 };
-pub use url_bar::{extract_host, extract_origin, resolve_input};
+pub use url_bar::{extract_host, extract_origin, is_external_protocol_url, resolve_input};
 pub use vault::{PasswordEntry, PasswordVault, generate_password};

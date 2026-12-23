@@ -1671,6 +1671,11 @@ pub fn build_window(
             let (tab_id, resolved, incognito) = {
                 let mut st = state.borrow_mut();
                 let resolved = resolve_input(&raw, st.config.search_engine);
+                if klyro_core::is_external_protocol_url(&resolved) {
+                    drop(st);
+                    cef_host.borrow_mut().navigate(0, &resolved);
+                    return;
+                }
                 let internal = is_internal_url(&resolved);
                 let id = match st.tabs.active_id() {
                     Some(id) => id,
@@ -3040,6 +3045,12 @@ pub fn build_window(
             let (id, resolved) = {
                 let mut st = state.borrow_mut();
                 let resolved = resolve_input(trimmed, st.config.search_engine);
+                if klyro_core::is_external_protocol_url(&resolved) {
+                    drop(st);
+                    cef_host.borrow_mut().navigate(0, &resolved);
+                    window.present();
+                    return;
+                }
                 let id = st.tabs.create_tab(resolved.clone(), false, false, true);
                 if !is_blank_or_internal(&resolved) {
                     let _ = st.storage.record_visit(&resolved, "");

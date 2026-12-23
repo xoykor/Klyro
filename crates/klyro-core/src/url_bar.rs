@@ -16,6 +16,22 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+/// Verifica se a URL usa um protocolo externo seguro (ex.: `magnet:`, `mailto:`, `steam:`)
+/// permitido para encaminhamento ao aplicativo padrão do sistema via `xdg-open`.
+pub fn is_external_protocol_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(
+        parsed.scheme(),
+        "magnet" | "mailto" | "steam" | "tg" | "discord" | "spotify" | "vscode" | "irc" | "ircs"
+    )
+}
+
 /// Resolve o texto digitado na barra de endereço para uma URL navegável ou busca no mecanismo padrão (Bing).
 pub fn resolve_input(raw: &str, engine: SearchEngine) -> String {
     let trimmed = raw.trim();
@@ -38,7 +54,11 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("about:") || lower.starts_with("file:") || lower.starts_with("klyro:") {
+    if lower.starts_with("about:")
+        || lower.starts_with("file:")
+        || lower.starts_with("klyro:")
+        || is_external_protocol_url(trimmed)
+    {
         return trimmed.to_string();
     }
 
@@ -198,5 +218,16 @@ mod tests {
             resolve_input("myserver:8080", SearchEngine::Bing),
             "http://myserver:8080"
         );
+    }
+
+    #[test]
+    fn validates_external_protocol_urls() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef&dn=Ubuntu";
+        assert!(is_external_protocol_url(magnet));
+        assert_eq!(resolve_input(magnet, SearchEngine::Bing), magnet);
+        assert!(is_external_protocol_url("mailto:test@example.com"));
+        assert!(!is_external_protocol_url("javascript:alert(1)"));
+        assert!(!is_external_protocol_url("file:///etc/passwd"));
+        assert!(!is_external_protocol_url("magnet:?xt=abc\nfoo"));
     }
 }
