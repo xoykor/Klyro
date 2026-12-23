@@ -30,6 +30,7 @@ pub enum BrowserEvent {
     FaviconChanged { tab_id: TabId, icon_url: String },
     AudioStateChanged { tab_id: TabId, is_audible: bool },
     ZoomChanged { tab_id: TabId, percent: u32 },
+    FullscreenChanged { tab_id: TabId, fullscreen: bool },
     ShortcutRequested(BrowserShortcut),
     LoadingChanged { tab_id: TabId, is_loading: bool, can_back: bool, can_forward: bool },
     BlockedCountChanged { tab_id: TabId, count: u64 },
@@ -631,6 +632,17 @@ mod backend {
                         title: t.to_string(),
                     });
                 }
+            }
+
+            fn on_fullscreen_mode_change(
+                &self,
+                _browser: Option<&mut Browser>,
+                fullscreen: ::std::os::raw::c_int,
+            ) {
+                let _ = self.shared.tx.send(BrowserEvent::FullscreenChanged {
+                    tab_id: self.shared.tab_id,
+                    fullscreen: fullscreen != 0,
+                });
             }
 
             fn on_address_change(

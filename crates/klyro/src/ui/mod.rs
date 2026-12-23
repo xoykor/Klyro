@@ -818,6 +818,33 @@ pub fn build_window(
         })
     };
 
+    let fullscreen_tab: Rc<Cell<Option<TabId>>> = Rc::new(Cell::new(None));
+    let apply_web_fullscreen: Rc<dyn Fn(Option<TabId>)> = {
+        let fullscreen_tab = fullscreen_tab.clone();
+        let header = header.clone();
+        let sidebar = sidebar.clone();
+        let load_progress = load_progress.clone();
+        let window = window.clone();
+        let sync_bounds = sync_viewport_bounds.clone();
+        Rc::new(move |target_tab: Option<TabId>| {
+            let fs = target_tab.is_some();
+            fullscreen_tab.set(target_tab);
+            header.set_visible(!fs);
+            sidebar.set_visible(!fs);
+            if fs {
+                load_progress.set_visible(false);
+                window.fullscreen();
+            } else {
+                window.unfullscreen();
+            }
+            sync_bounds();
+            let sb1 = sync_bounds.clone();
+            gtk::glib::timeout_add_local_once(Duration::from_millis(60), move || sb1());
+            let sb2 = sync_bounds.clone();
+            gtk::glib::timeout_add_local_once(Duration::from_millis(180), move || sb2());
+        })
+    };
+
     let refresh_viewport_info: Rc<dyn Fn()> = {
         let state = state.clone();
         let cef_host = cef_host.clone();
@@ -843,9 +870,17 @@ pub fn build_window(
         let tab_speeds_ref = tab_video_speeds.clone();
         let load_prog_ref = load_progress.clone();
         let sync_bounds = sync_viewport_bounds.clone();
+        let fs_tab_ref = fullscreen_tab.clone();
+        let apply_fs_ref = apply_web_fullscreen.clone();
         Rc::new(move || {
             let st = state.borrow();
             let host = cef_host.borrow();
+
+            if let Some(fs_id) = fs_tab_ref.get()
+                && st.tabs.active_id() != Some(fs_id)
+            {
+                apply_fs_ref(None);
+            }
 
             if let Some(tab) = st.tabs.active_tab() {
                 let is_internal = is_internal_url(&tab.url);
@@ -3263,6 +3298,17 @@ pub fn build_window(
                         if state.borrow().tabs.active_id() == Some(tab_id) {
                             zoom_btn.set_label(&format!("{percent}%"));
                             zoom_btn.set_visible(percent != 100);
+                        }
+                    }
+                    BrowserEvent::FullscreenChanged { tab_id, fullscreen } => {
+                        if fullscreen {
+                            if state.borrow().tabs.active_id() == Some(tab_id) {
+                                apply_web_fullscreen(Some(tab_id));
+                            }
+                        } else if fullscreen_tab.get() == Some(tab_id)
+                            || fullscreen_tab.get().is_some()
+                        {
+                            apply_web_fullscreen(None);
                         }
                     }
                     BrowserEvent::ShortcutRequested(shortcut) => {
