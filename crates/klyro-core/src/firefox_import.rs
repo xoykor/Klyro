@@ -465,7 +465,8 @@ pub fn import_bookmarks_from_profile(storage: &Storage, profile_dir: &Path) -> R
          JOIN moz_places p ON b.fk = p.id
          LEFT JOIN moz_bookmarks parent ON b.parent = parent.id
          WHERE b.type = 1
-           AND (p.url LIKE 'http://%' OR p.url LIKE 'https://%')",
+           AND (p.url LIKE 'http://%' OR p.url LIKE 'https://%')
+         ORDER BY b.parent, b.position",
     )?;
     let mut added = 0usize;
     let rows = stmt.query_map([], |row| {
@@ -477,10 +478,12 @@ pub fn import_bookmarks_from_profile(storage: &Storage, profile_dir: &Path) -> R
     })?;
     for row in rows {
         let (url, title, folder) = row?;
-        let folder_name = if folder.trim().is_empty() {
-            "Firefox"
-        } else {
-            folder.trim()
+        let folder_name = match folder.trim() {
+            "" => "Firefox",
+            "toolbar" => "Barra de favoritos",
+            "unfiled" => "Outros favoritos",
+            "menu" => "Menu Favoritos",
+            other => other,
         };
         if storage.insert_bookmark_if_missing(&url, &title, folder_name)? {
             added += 1;

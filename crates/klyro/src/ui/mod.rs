@@ -650,6 +650,28 @@ pub fn build_window(
     viewport.set_valign(gtk::Align::Fill);
     viewport.add_css_class("klyro-viewport-placeholder");
 
+    // Barra de favoritos (exibida apenas em nova aba por padrão).
+    let bookmarks_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    bookmarks_bar.add_css_class("klyro-bookmarks-bar");
+    bookmarks_bar.set_visible(false);
+
+    let bm_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hexpand(true)
+        .build();
+    let bm_items_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    bm_items_box.set_valign(gtk::Align::Center);
+    bm_scroll.set_child(Some(&bm_items_box));
+
+    let bm_all_btn = gtk::Button::from_icon_name("user-bookmarks-symbolic");
+    bm_all_btn.add_css_class("flat");
+    bm_all_btn.add_css_class("klyro-bookmark-chip");
+    bm_all_btn.set_tooltip_text(Some("Todos os favoritos (klyro://bookmarks)"));
+    bookmarks_bar.append(&bm_scroll);
+    bookmarks_bar.append(&bm_all_btn);
+    viewport.append(&bookmarks_bar);
+
     let status_info_label = gtk::Label::builder()
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -672,6 +694,7 @@ pub fn build_window(
 
     let navigate_active_ref: Rc<RefCell<Option<Rc<dyn Fn(String)>>>> = Rc::new(RefCell::new(None));
     let rebuild_tabs_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let rebuild_bookmarks_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let syncing_internal_subtab = Rc::new(Cell::new(false));
 
     let settings_tab_view = {
@@ -803,6 +826,7 @@ pub fn build_window(
         let url_entry = url_entry.clone();
         let url_box = url_box.clone();
         let star_btn = star_btn.clone();
+        let bookmarks_bar_ref = bookmarks_bar.clone();
         let shield_btn = shield_btn.clone();
         let suppress_ac = suppress_ac.clone();
         let url_focused = url_focused.clone();
@@ -879,8 +903,16 @@ pub fn build_window(
                 } else {
                     "non-starred-symbolic"
                 });
+                if bookmarked {
+                    star_btn.add_css_class("klyro-starred");
+                    star_btn.set_tooltip_text(Some("Remover dos favoritos (Ctrl+D)"));
+                } else {
+                    star_btn.remove_css_class("klyro-starred");
+                    star_btn.set_tooltip_text(Some("Favoritar página (Ctrl+D)"));
+                }
                 star_btn.set_visible(!is_internal && !is_blank);
                 star_btn.set_sensitive(!is_internal && !is_blank);
+                bookmarks_bar_ref.set_visible(is_blank && !is_internal);
 
                 let is_https = tab.url.starts_with("https://");
                 let host_opt = extract_host(&tab.url);
@@ -2471,20 +2503,228 @@ pub fn build_window(
             popover.popup();
         });
     }
+    let rebuild_bookmarks_bar: Rc<dyn Fn()> = {
+        let state_bm = state.clone();
+        let bm_box = bm_items_box.clone();
+        let favicons_bm = favicons.clone();
+        let nav_ref = navigate_active_ref.clone();
+        let host_bm = cef_host.clone();
+        let vp_bm = viewport.clone();
+        let rb_tabs_ref = rebuild_tabs_ref.clone();
+        let rb_self_ref = rebuild_bookmarks_ref.clone();
+        let refresh_bm = refresh_viewport_info.clone();
+        let settings_refresh_bm = settings_tab_view.refresh_all.clone();
+        Rc::new(move || {
+            while let Some(child) = bm_box.first_child() {
+                bm_box.remove(&child);
+            }
+            let items = state_bm
+                .borrow()
+                .storage
+                .list_toolbar_bookmarks()
+                .unwrap_or_default();
+            if items.is_empty() {
+                let hint = gtk::Label::new(Some(
+                    "Nenhum favorito na barra — clique na estrela (Ctrl+D) ou importe do Firefox.",
+                ));
+                hint.add_css_class("dim-label");
+                hint.set_margin_start(4);
+                bm_box.append(&hint);
+                return;
+            }
+            for bm in items {
+                let btn = gtk::Button::new();
+                btn.add_css_class("flat");
+                btn.add_css_class("klyro-bookmark-chip");
+                let label_text = if bm.title.trim().is_empty() {
+                    extract_host(&bm.url).unwrap_or_else(|| bm.url.clone())
+                } else {
+                    bm.title.clone()
+                };
+                btn.set_tooltip_text(Some(&format!("{label_text}\n{}", bm.url)));
+
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let icon_w: gtk::Widget =
+                    if let Some(tex) = favicons_bm.borrow_mut().get_or_fetch(&bm.url, None) {
+                        let img = gtk::Image::from_paintable(Some(&tex));
+                        img.set_pixel_size(14);
+                        img.add_css_class("klyro-favicon");
+                        img.upcast()
+                    } else {
+                        let img = gtk::Image::from_icon_name("web-browser-symbolic");
+                        img.set_pixel_size(14);
+                        img.upcast()
+                    };
+                let lbl = gtk::Label::new(Some(&label_text));
+                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                lbl.set_max_width_chars(22);
+                row.append(&icon_w);
+                row.append(&lbl);
+                btn.set_child(Some(&row));
+
+                // Clique esquerdo: abre na aba atual.
+                {
+                    let nav = nav_ref.clone();
+                    let url_c = bm.url.clone();
+                    btn.connect_clicked(move |_| {
+                        if let Some(f) = nav.borrow().clone() {
+                            f(url_c.clone());
+                        }
+                    });
+                }
+
+                // Clique do meio: abre em nova aba em segundo plano.
+                {
+                    let mid = gtk::GestureClick::builder().button(2).build();
+                    let st_m = state_bm.clone();
+                    let host_m = host_bm.clone();
+                    let vp_m = vp_bm.clone();
+                    let rb_m = rb_tabs_ref.clone();
+                    let url_m = bm.url.clone();
+                    mid.connect_pressed(move |_, _, _, _| {
+                        let id = {
+                            let mut st = st_m.borrow_mut();
+                            let id = st.tabs.create_tab(url_m.clone(), false, false, false);
+                            st.persist_session();
+                            id
+                        };
+                        let xid = extract_xid(&vp_m);
+                        host_m
+                            .borrow_mut()
+                            .ensure_browser_with_visibility(id, &url_m, false, xid, false);
+                        if let Some(rb) = rb_m.borrow().clone() {
+                            rb();
+                        }
+                    });
+                    btn.add_controller(mid);
+                }
+
+                // Botão direito: abrir em nova aba ou remover dos favoritos.
+                {
+                    let rclick = gtk::GestureClick::builder().button(3).build();
+                    let btn_anchor = btn.clone();
+                    let st_r = state_bm.clone();
+                    let host_r = host_bm.clone();
+                    let vp_r = vp_bm.clone();
+                    let rb_t = rb_tabs_ref.clone();
+                    let rb_b = rb_self_ref.clone();
+                    let rf_r = refresh_bm.clone();
+                    let sr_r = settings_refresh_bm.clone();
+                    let url_r = bm.url.clone();
+                    rclick.connect_pressed(move |_, _, _, _| {
+                        let pop = gtk::Popover::builder()
+                            .has_arrow(false)
+                            .autohide(true)
+                            .build();
+                        pop.add_css_class("klyro-ctx-menu");
+                        pop.set_parent(&btn_anchor);
+                        let pw = pop.downgrade();
+                        pop.connect_closed(move |_| {
+                            if let Some(p) = pw.upgrade() {
+                                p.unparent();
+                            }
+                        });
+                        let m = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                        let open_new = gtk::Button::with_label("Abrir em nova aba");
+                        open_new.add_css_class("flat");
+                        open_new.add_css_class("klyro-ctx-item");
+                        {
+                            let st_o = st_r.clone();
+                            let host_o = host_r.clone();
+                            let vp_o = vp_r.clone();
+                            let rb_o = rb_t.clone();
+                            let u_o = url_r.clone();
+                            let po = pop.downgrade();
+                            open_new.connect_clicked(move |_| {
+                                if let Some(p) = po.upgrade() {
+                                    p.popdown();
+                                }
+                                let id = {
+                                    let mut st = st_o.borrow_mut();
+                                    let id = st.tabs.create_tab(u_o.clone(), false, false, true);
+                                    st.persist_session();
+                                    id
+                                };
+                                let xid = extract_xid(&vp_o);
+                                let mut h = host_o.borrow_mut();
+                                h.ensure_browser(id, &u_o, false, xid);
+                                h.set_active_tab(id);
+                                h.focus_browser(id);
+                                drop(h);
+                                if let Some(rb) = rb_o.borrow().clone() {
+                                    rb();
+                                }
+                            });
+                        }
+                        let del_btn = gtk::Button::with_label("Remover dos favoritos");
+                        del_btn.add_css_class("flat");
+                        del_btn.add_css_class("klyro-ctx-item");
+                        del_btn.add_css_class("danger");
+                        {
+                            let st_d = st_r.clone();
+                            let rb_d = rb_b.clone();
+                            let rf_d = rf_r.clone();
+                            let sr_d = sr_r.clone();
+                            let u_d = url_r.clone();
+                            let pd = pop.downgrade();
+                            del_btn.connect_clicked(move |_| {
+                                if let Some(p) = pd.upgrade() {
+                                    p.popdown();
+                                }
+                                let _ = st_d.borrow().storage.remove_bookmark(&u_d);
+                                if let Some(rb) = rb_d.borrow().clone() {
+                                    rb();
+                                }
+                                sr_d();
+                                rf_d();
+                            });
+                        }
+                        m.append(&open_new);
+                        m.append(&del_btn);
+                        pop.set_child(Some(&m));
+                        pop.popup();
+                    });
+                    btn.add_controller(rclick);
+                }
+
+                bm_box.append(&btn);
+            }
+        })
+    };
+    *rebuild_bookmarks_ref.borrow_mut() = Some(rebuild_bookmarks_bar.clone());
+    rebuild_bookmarks_bar();
+
+    {
+        let open_int = open_internal_tab.clone();
+        bm_all_btn.connect_clicked(move |_| open_int("bookmarks"));
+    }
+
     {
         let state = state.clone();
         let refresh = refresh_viewport_info.clone();
+        let rebuild_bm = rebuild_bookmarks_bar.clone();
+        let settings_refresh_star = settings_tab_view.refresh_all.clone();
         star_btn.connect_clicked(move |_| {
             {
                 let st = state.borrow();
-                if let Some(tab) = st.tabs.active_tab() {
+                if let Some(tab) = st.tabs.active_tab()
+                    && !is_internal_url(&tab.url)
+                    && !tab.url.is_empty()
+                    && tab.url != "about:blank"
+                {
                     if st.storage.is_bookmarked(&tab.url) {
                         let _ = st.storage.remove_bookmark(&tab.url);
                     } else {
-                        let _ = st.storage.add_bookmark(&tab.url, tab.display_title(), "Geral");
+                        let _ = st.storage.add_bookmark(
+                            &tab.url,
+                            tab.display_title(),
+                            "Barra de favoritos",
+                        );
                     }
                 }
             }
+            rebuild_bm();
+            settings_refresh_star();
             refresh();
         });
     }
@@ -2572,6 +2812,8 @@ pub fn build_window(
         let win = window.clone();
         let open_int = open_internal_tab.clone();
         let refresh = refresh_viewport_info.clone();
+        let rebuild_bm_key = rebuild_bookmarks_bar.clone();
+        let settings_refresh_key = settings_tab_view.refresh_all.clone();
         let zoom_btn = zoom_btn.clone();
         let tab_speeds_key = tab_video_speeds.clone();
         let update_speed_key = update_speed_ui.clone();
@@ -2623,6 +2865,35 @@ pub fn build_window(
                     if let Some(id) = state.borrow().tabs.active_id() {
                         let cur = tab_speeds_key.borrow().get(&id).copied().unwrap_or(1.0);
                         update_speed_key(id, (cur + 0.1).min(6.0));
+                    }
+                    gtk::glib::Propagation::Stop
+                }
+                (true, false, gtk::gdk::Key::d) | (true, false, gtk::gdk::Key::D) => {
+                    let changed = {
+                        let st = state.borrow();
+                        if let Some(tab) = st.tabs.active_tab()
+                            && !is_internal_url(&tab.url)
+                            && !tab.url.is_empty()
+                            && tab.url != "about:blank"
+                        {
+                            if st.storage.is_bookmarked(&tab.url) {
+                                let _ = st.storage.remove_bookmark(&tab.url);
+                            } else {
+                                let _ = st.storage.add_bookmark(
+                                    &tab.url,
+                                    tab.display_title(),
+                                    "Barra de favoritos",
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        rebuild_bm_key();
+                        settings_refresh_key();
+                        refresh();
                     }
                     gtk::glib::Propagation::Stop
                 }
@@ -2681,22 +2952,6 @@ pub fn build_window(
                     if let Some(id) = state.borrow().tabs.active_id() {
                         cef_host.borrow().open_devtools(id);
                     }
-                    gtk::glib::Propagation::Stop
-                }
-                (true, false, gtk::gdk::Key::d) | (true, false, gtk::gdk::Key::D) => {
-                    {
-                        let st = state.borrow();
-                        if let Some(tab) = st.tabs.active_tab()
-                            && !is_blank_or_internal(&tab.url)
-                        {
-                            if st.storage.is_bookmarked(&tab.url) {
-                                let _ = st.storage.remove_bookmark(&tab.url);
-                            } else {
-                                let _ = st.storage.add_bookmark(&tab.url, tab.display_title(), "Geral");
-                            }
-                        }
-                    }
-                    refresh();
                     gtk::glib::Propagation::Stop
                 }
                 (true, false, gtk::gdk::Key::h) | (true, false, gtk::gdk::Key::H) => {
@@ -2818,6 +3073,8 @@ pub fn build_window(
         let open_ext_dl = open_external_url.clone();
         let sync_bounds = sync_viewport_bounds.clone();
         let favicons = favicons.clone();
+        let bookmarks_bar_pump = bookmarks_bar.clone();
+        let rebuild_bm_pump = rebuild_bookmarks_bar.clone();
         let ac_pending_icons = ac_pending_icons.clone();
         let bg_pulse_tabs = bg_pulse_tabs.clone();
         let release_url_pump = release_url_bar_focus.clone();
@@ -2862,6 +3119,9 @@ pub fn build_window(
 
             let mut need_rebuild = favicons.borrow_mut().poll_ready();
             if need_rebuild {
+                if bookmarks_bar_pump.is_visible() {
+                    rebuild_bm_pump();
+                }
                 let mut pending = ac_pending_icons.borrow_mut();
                 if !pending.is_empty() {
                     let mut fav = favicons.borrow_mut();

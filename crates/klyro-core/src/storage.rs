@@ -264,6 +264,28 @@ impl Storage {
         .is_ok()
     }
 
+    pub fn list_toolbar_bookmarks(&self) -> Result<Vec<BookmarkEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, url, title, folder, created_at
+             FROM bookmarks
+             WHERE folder IN ('Barra de favoritos', 'toolbar', 'Geral')
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(BookmarkEntry {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    folder: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn list_bookmarks(&self, query: &str) -> Result<Vec<BookmarkEntry>> {
         let conn = self.lock_conn();
         let pattern = format!("%{}%", Self::escape_like(query.trim()));

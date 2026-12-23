@@ -568,3 +568,27 @@
     min-height: 14px;
     padding: 0 3px;
 }
+
+.klyro-starred image {
+    color: #facc15;
+}
+
+.klyro-bookmarks-bar {
+    background-color: alpha(@headerbar_bg_color, 0.92);
+    border-bottom: 1px solid alpha(@borders, 0.55);
+    padding: 4px 10px;
+}
+
+.klyro-bookmark-chip {
+    min-height: 26px;
+    padding: 2px 8px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: @window_fg_color;
+    transition: background-color 140ms ease;
+}
+
+.klyro-bookmark-chip:hover {
+    background-color: alpha(@window_fg_color, 0.11);
+}
