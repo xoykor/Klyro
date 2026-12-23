@@ -1,4 +1,65 @@
 use crate::config::KlyroConfig;
+use std::process::Command;
+use std::sync::OnceLock;
+
+/// Extrai o fator de escala a partir da saída de `xrdb -query` (`Xft.dpi`).
+fn parse_xft_dpi_scale(xrdb_output: &str) -> Option<f64> {
+    for line in xrdb_output.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("xft.dpi")
+            && let Ok(dpi) = val.trim().parse::<f64>()
+            && dpi > 0.0
+        {
+            let scale = (dpi / 96.0).clamp(1.0, 2.5);
+            return Some((scale * 100.0).round() / 100.0);
+        }
+    }
+    None
+}
+
+fn format_scale_factor(scale: f64) -> String {
+    let rounded = (scale * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.005 {
+        format!("{}", rounded.round() as i32)
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Detecta o fator de escala do sistema (ex.: `Xft.dpi: 168` -> `1.75`).
+pub fn detect_system_scale_factor() -> f64 {
+    static CACHED: OnceLock<f64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if let Ok(raw) = std::env::var("KLYRO_SCALE")
+            && let Ok(v) = raw.trim().parse::<f64>()
+            && (0.5..=3.0).contains(&v)
+        {
+            return (v * 100.0).round() / 100.0;
+        }
+
+        if let Ok(out) = Command::new("xrdb").arg("-query").output()
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(scale) = parse_xft_dpi_scale(&stdout) {
+                return scale;
+            }
+        }
+
+        for var in ["GDK_SCALE", "QT_SCALE_FACTOR"] {
+            if let Ok(raw) = std::env::var(var)
+                && let Ok(v) = raw.trim().parse::<f64>()
+                && (1.0..=3.0).contains(&v)
+            {
+                return (v * 100.0).round() / 100.0;
+            }
+        }
+
+        1.0
+    })
+}
 
 /// Gera as flags do Chromium/CEF otimizadas para:
 /// - Compatibilidade 100% com a web moderna (Blink + V8 intactos)
@@ -6,11 +67,12 @@ use crate::config::KlyroConfig;
 /// - Aceleração de vídeo por hardware (VA-API em AMD RDNA2 / Navi 22 e GPUs Intel/AMD)
 /// - Rede rápida (HTTP/3 QUIC) e remoção de serviços de telemetria/fundo
 pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
+    let scale_factor = format_scale_factor(detect_system_scale_factor());
     let mut switches = vec![
         // Embedding windowed via X11/XWayland garante zero-copy GPU (sem memcpy de frames na CPU).
         ("ozone-platform".into(), Some("x11".into())),
-        // Evita zoom 1.5x/recorte sob KDE XWayland com Xft.dpi=144 quando a janela GTK4 está em scale_factor=1.
-        ("force-device-scale-factor".into(), Some("1".into())),
+        // Acompanha o escalonamento real do sistema (ex.: Xft.dpi=168 -> 1.75x).
+        ("force-device-scale-factor".into(), Some(scale_factor)),
         ("disable-background-networking".into(), None),
         ("disable-component-update".into(), None),
         ("disable-default-apps".into(), None),
@@ -88,4 +150,25 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
     switches.push(("v8-cache-options".into(), Some("code".into())));
 
     switches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xft_dpi_scale() {
+        assert_eq!(parse_xft_dpi_scale("Xft.dpi:\t168\n"), Some(1.75));
+        assert_eq!(parse_xft_dpi_scale("xft.dpi: 144\n"), Some(1.5));
+        assert_eq!(parse_xft_dpi_scale("Xft.dpi: 96\n"), Some(1.0));
+        assert_eq!(parse_xft_dpi_scale("Xft.antialias: 1\n"), None);
+    }
+
+    #[test]
+    fn formats_scale_factor_cleanly() {
+        assert_eq!(format_scale_factor(1.75), "1.75");
+        assert_eq!(format_scale_factor(1.5), "1.5");
+        assert_eq!(format_scale_factor(1.0), "1");
+        assert_eq!(format_scale_factor(2.0), "2");
+    }
 }

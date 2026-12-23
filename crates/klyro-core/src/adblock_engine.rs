@@ -29,6 +29,14 @@ pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
         "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
     ),
     (
+        "ublock-quick-fixes.txt",
+        "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+    ),
+    (
+        "ublock-badware.txt",
+        "https://ublockorigin.github.io/uAssets/filters/badware.txt",
+    ),
+    (
         "peter-lowe.txt",
         "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
     ),
@@ -114,7 +122,35 @@ const BUILTIN_RULES: &str = r#"
 ||syndication.realsrv.com^
 ||a.adtng.com^
 ||pornhub.com/front/index_ad^
+||deployads.com^
+||tags-cdn.deployads.com^
+||myanimelist.net/ms/img/resources/pda/
+||myanimelist.net/ms/u/
+myanimelist.net##a[data-ga-click-type="hia"]
+myanimelist.net##a[href^="/ms/u/"]
+myanimelist.net##img[src^="/ms/img/resources/pda/"]
+myanimelist.net##div:has(> a[href^="/ms/u/"])
+myanimelist.net##[id^="ad-skin-"]
+myanimelist.net##.ad-skin-side
+myanimelist.net##.ad-skin-side-outer
+myanimelist.net##.left_bottom_ad
+myanimelist.net##.right_middle_ad
+myanimelist.net##.right_top_ad
+myanimelist.net##.mal-ad-unit
 "#;
+
+/// Seletores genéricos de baixo falso-positivo para colapsar containers de anúncio.
+const GENERIC_AD_SELECTORS: &[&str] = &[
+    "ins.adsbygoogle",
+    "[id^=\"div-gpt-ad-\"]",
+    "[id^=\"google_ads_iframe_\"]",
+    "[data-ad-slot]",
+    ".ad-skin-side",
+    ".ad-skin-side-outer",
+    "iframe[src*=\"doubleclick.net\"]",
+    "iframe[src*=\"googlesyndication.com\"]",
+    "iframe[src*=\"amazon-adsystem.com\"]",
+];
 
 /// Bloqueador nativo de rede baseado em `adblock-rust` (mesmo motor do Brave).
 #[derive(Clone)]
@@ -293,10 +329,14 @@ impl AdblockEngine {
                     && !s.contains(":xpath(")
             })
             .collect();
+        if !resources.generichide {
+            selectors.extend_from_slice(GENERIC_AD_SELECTORS);
+        }
         if selectors.is_empty() {
             return None;
         }
         selectors.sort_unstable();
+        selectors.dedup();
 
         // Agrupa em blocos de 25 seletores para que um seletor inválido não anule os demais.
         let mut css = String::new();
@@ -398,5 +438,25 @@ mod tests {
 
         engine.toggle_host("example.com");
         assert!(engine.cosmetic_js_for_url("https://example.com/page").is_none());
+    }
+
+    #[test]
+    fn blocks_mal_first_party_ads_and_injects_generic_selectors() {
+        let tmp = std::env::temp_dir().join("klyro_adblock_mal_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&tmp);
+        let engine = AdblockEngine::new(&tmp, true, BTreeSet::new());
+
+        assert!(engine.should_block(
+            "https://myanimelist.net/ms/img/resources/pda/VN_20261218_PDA/PDA_PC_top.png",
+            "https://myanimelist.net/",
+            "image"
+        ));
+        let js = engine
+            .cosmetic_js_for_url("https://myanimelist.net/")
+            .expect("expected cosmetic JS for MAL");
+        assert!(js.contains("a[href^=\\\"/ms/u/\\\"]"));
+        assert!(js.contains("[id^=\\\"ad-skin-\\\"]"));
+        assert!(js.contains("ins.adsbygoogle"));
     }
 }

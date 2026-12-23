@@ -24,7 +24,7 @@ pub use bitwarden::{
     bitwarden_unlock_with_password, filter_query_for_url, import_bitwarden_into_local_vault,
     import_entries_into_bitwarden,
 };
-pub use cef_flags::build_cef_switches;
+pub use cef_flags::{build_cef_switches, detect_system_scale_factor};
 pub use config::{KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};
 pub use firefox_import::{
     FirefoxImportSummary, FirefoxProfile, HELPER_FLAG_READ_FF_LOGINS, discover_firefox_profiles,

@@ -1845,11 +1845,12 @@ if(!window.__klyroSpeedHooked){{
                 }
             }
             let effective_parent = if host_xid != 0 { host_xid } else { parent_xid };
+            let scale = klyro_core::detect_system_scale_factor().max(1.0);
             let cef_rect = Rect {
                 x: 0,
                 y: 0,
-                width: rect.width.max(100),
-                height: rect.height.max(100),
+                width: ((rect.width as f64 / scale).round() as i32).max(100),
+                height: ((rect.height as f64 / scale).round() as i32).max(100),
             };
             let mut window_info = WindowInfo::default().set_as_child(effective_parent, &cef_rect);
             // Alloy é obrigatório (e muito mais leve em RAM) para embutir em janela filha X11/GTK4.
