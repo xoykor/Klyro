@@ -284,12 +284,72 @@ mod backend {
         out
     }
 
+    static CEF_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+    static CEF_WORK_SCHEDULED: AtomicBool = AtomicBool::new(false);
+    static CEF_TIMER_SCHEDULED: AtomicBool = AtomicBool::new(false);
+    static CEF_IN_WORK: AtomicBool = AtomicBool::new(false);
+
+    pub fn pump_cef_work_guarded() {
+        if CEF_SHUTTING_DOWN.load(Ordering::Acquire) {
+            return;
+        }
+        if CEF_IN_WORK
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        cef::do_message_loop_work();
+        CEF_IN_WORK.store(false, Ordering::Release);
+    }
+
+    wrap_browser_process_handler! {
+        struct KlyroBrowserProcessHandler;
+
+        impl BrowserProcessHandler {
+            fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+                if CEF_SHUTTING_DOWN.load(Ordering::Acquire) {
+                    return;
+                }
+                if delay_ms <= 0 {
+                    if CEF_WORK_SCHEDULED
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        gtk::glib::MainContext::default().invoke(|| {
+                            CEF_WORK_SCHEDULED.store(false, Ordering::Release);
+                            pump_cef_work_guarded();
+                        });
+                    }
+                } else if CEF_TIMER_SCHEDULED
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let clamped = (delay_ms as u64).clamp(1, 33);
+                    gtk::glib::MainContext::default().invoke(move || {
+                        gtk::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(clamped),
+                            || {
+                                CEF_TIMER_SCHEDULED.store(false, Ordering::Release);
+                                pump_cef_work_guarded();
+                            },
+                        );
+                    });
+                }
+            }
+        }
+    }
+
     wrap_app! {
         pub struct KlyroCefApp {
             switches: Arc<Vec<(String, Option<String>)>>,
         }
 
         impl App {
+            fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+                Some(KlyroBrowserProcessHandler::new())
+            }
+
             fn on_before_command_line_processing(
                 &self,
                 _process_type: Option<&CefString>,
@@ -371,7 +431,7 @@ mod backend {
             no_sandbox,
             browser_subprocess_path: CefString::from(exe_path.to_string_lossy().as_ref()),
             multi_threaded_message_loop: 0,
-            external_message_pump: 0,
+            external_message_pump: 1,
             windowless_rendering_enabled: 0,
             root_cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
             cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
@@ -399,6 +459,7 @@ mod backend {
     }
 
     pub fn shutdown_cef() {
+        CEF_SHUTTING_DOWN.store(true, Ordering::Release);
         shutdown();
     }
 
@@ -2292,7 +2353,7 @@ pub struct CefHost {
 /// Processa eventos pendentes do CEF sem manter borrow no `CefHost` (evita reentrância com GTK4).
 pub fn pump_cef_work() {
     #[cfg(feature = "cef-backend")]
-    cef::do_message_loop_work();
+    backend::pump_cef_work_guarded();
 }
 
 impl CefHost {

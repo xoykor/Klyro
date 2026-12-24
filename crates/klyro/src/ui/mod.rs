@@ -3213,7 +3213,7 @@ pub fn build_window(
         let win_w = window.clone();
         let cs_pump = content_stack.clone();
 
-        let interval_ms = if cfg!(feature = "cef-backend") { 16 } else { 250 };
+        let interval_ms = if cfg!(feature = "cef-backend") { 33 } else { 250 };
         gtk::glib::timeout_add_local(Duration::from_millis(interval_ms), move || {
             if shut_pump.get() {
                 return gtk::glib::ControlFlow::Break;
