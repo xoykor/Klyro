@@ -103,7 +103,7 @@ fn decode_png_layer(layer: &ThemeBgLayer) -> Option<DecodedLayer> {
         let (fx, fy, fw, fh, delay, dispose_op, blend_op) = match frame_ctrl {
             Some(fc) => {
                 let den = if fc.delay_den == 0 { 100 } else { fc.delay_den };
-                let ms = ((fc.delay_num as u64) * 1000 / (den as u64)).clamp(16, 5000);
+                let ms = ((fc.delay_num as u64) * 1000 / (den as u64)).clamp(50, 5000);
                 (
                     fc.x_offset as usize,
                     fc.y_offset as usize,

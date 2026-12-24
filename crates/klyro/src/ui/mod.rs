@@ -1068,6 +1068,7 @@ pub fn build_window(
         let closing_tabs = closing_tabs.clone();
         let tab_revealers = tab_revealers.clone();
         let rebuild_tabs_ref = rebuild_tabs_ref.clone();
+        let wake_hibernated_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
         Rc::new(move |tab_id: TabId| {
             // Evita fechamento duplo durante os 150ms da animação.
             if !closing_tabs.borrow_mut().insert(tab_id) {
@@ -1110,6 +1111,7 @@ pub fn build_window(
             let pending_scroll_restore = pending_scroll_restore.clone();
             let closing_tabs = closing_tabs.clone();
             let rebuild_tabs_ref = rebuild_tabs_ref.clone();
+            let wake_gen = wake_hibernated_gen.clone();
             gtk::glib::timeout_add_local_once(Duration::from_millis(145), move || {
                 closing_tabs.borrow_mut().remove(&tab_id);
                 let prev_scroll = tabs_scroll.vadjustment().value();
@@ -1127,7 +1129,7 @@ pub fn build_window(
                     return;
                 }
 
-                {
+                let next_active = {
                     let mut st = state.borrow_mut();
                     st.tabs.close_tab(tab_id);
                     if st.tabs.tabs().is_empty() {
@@ -1135,11 +1137,33 @@ pub fn build_window(
                         st.tabs.create_tab(home, false, false, true);
                     }
                     st.persist_session();
-                }
+                    st.tabs
+                        .active_tab()
+                        .map(|t| (t.id, is_blank_or_internal(&t.url)))
+                };
+                let wg = wake_gen.get().wrapping_add(1);
+                wake_gen.set(wg);
                 {
                     let mut host = cef_host.borrow_mut();
                     host.close_tab(tab_id);
-                    ensure_active_tab_browser(&state, &mut host, &viewport);
+                    if let Some((next_id, false)) = next_active
+                        && !host.has_browser(next_id)
+                    {
+                        // Evita criar e destruir vários renderers/superfícies GPU em sequência ao fechar abas rápido.
+                        host.set_active_tab(next_id);
+                        let st_w = state.clone();
+                        let host_w = cef_host.clone();
+                        let vp_w = viewport.clone();
+                        let wg_ref = wake_gen.clone();
+                        gtk::glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                            if wg_ref.get() == wg && st_w.borrow().tabs.active_id() == Some(next_id)
+                            {
+                                ensure_active_tab_browser(&st_w, &mut host_w.borrow_mut(), &vp_w);
+                            }
+                        });
+                    } else {
+                        ensure_active_tab_browser(&state, &mut host, &viewport);
+                    }
                 }
 
                 let mut next_scroll = prev_scroll;

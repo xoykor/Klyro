@@ -371,7 +371,7 @@ mod backend {
             no_sandbox,
             browser_subprocess_path: CefString::from(exe_path.to_string_lossy().as_ref()),
             multi_threaded_message_loop: 0,
-            external_message_pump: 1,
+            external_message_pump: 0,
             windowless_rendering_enabled: 0,
             root_cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
             cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
@@ -2593,6 +2593,22 @@ impl CefHost {
 
     pub fn close_tab(&mut self, tab_id: TabId) {
         self.hibernate_tab(tab_id);
+    }
+
+    pub fn has_browser(&self, tab_id: TabId) -> bool {
+        #[cfg(feature = "cef-backend")]
+        {
+            self.real
+                .browsers
+                .lock()
+                .ok()
+                .map(|m| m.contains_key(&tab_id))
+                .unwrap_or(false)
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            self.active_handles.contains_key(&tab_id)
+        }
     }
 
     pub fn set_active_tab(&mut self, tab_id: TabId) {
