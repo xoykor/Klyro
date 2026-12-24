@@ -284,70 +284,12 @@ mod backend {
         out
     }
 
-    static CEF_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-    static CEF_WORK_SCHEDULED: AtomicBool = AtomicBool::new(false);
-    static CEF_TIMER_SCHEDULED: AtomicBool = AtomicBool::new(false);
-    static CEF_IN_WORK: AtomicBool = AtomicBool::new(false);
-
-    pub fn pump_cef_work_guarded() {
-        if CEF_SHUTTING_DOWN.load(Ordering::Acquire) {
-            return;
-        }
-        if CEF_IN_WORK
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        cef::do_message_loop_work();
-        CEF_IN_WORK.store(false, Ordering::Release);
-    }
-
-    wrap_browser_process_handler! {
-        struct KlyroBrowserProcessHandler;
-
-        impl BrowserProcessHandler {
-            fn on_schedule_message_pump_work(&self, delay_ms: i64) {
-                if CEF_SHUTTING_DOWN.load(Ordering::Acquire) {
-                    return;
-                }
-                if delay_ms <= 0 {
-                    if CEF_WORK_SCHEDULED
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        gtk::glib::idle_add_once(|| {
-                            CEF_WORK_SCHEDULED.store(false, Ordering::Release);
-                            pump_cef_work_guarded();
-                        });
-                    }
-                } else if CEF_TIMER_SCHEDULED
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let clamped = (delay_ms as u64).clamp(1, 33);
-                    gtk::glib::timeout_add_once(
-                        std::time::Duration::from_millis(clamped),
-                        || {
-                            CEF_TIMER_SCHEDULED.store(false, Ordering::Release);
-                            pump_cef_work_guarded();
-                        },
-                    );
-                }
-            }
-        }
-    }
-
     wrap_app! {
         pub struct KlyroCefApp {
             switches: Arc<Vec<(String, Option<String>)>>,
         }
 
         impl App {
-            fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-                Some(KlyroBrowserProcessHandler::new())
-            }
-
             fn on_before_command_line_processing(
                 &self,
                 _process_type: Option<&CefString>,
@@ -428,8 +370,8 @@ mod backend {
             size: std::mem::size_of::<Settings>(),
             no_sandbox,
             browser_subprocess_path: CefString::from(exe_path.to_string_lossy().as_ref()),
-            multi_threaded_message_loop: 0,
-            external_message_pump: 1,
+            multi_threaded_message_loop: 1,
+            external_message_pump: 0,
             windowless_rendering_enabled: 0,
             root_cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
             cache_path: CefString::from(paths.cef_cache_dir.to_string_lossy().as_ref()),
@@ -457,7 +399,6 @@ mod backend {
     }
 
     pub fn shutdown_cef() {
-        CEF_SHUTTING_DOWN.store(true, Ordering::Release);
         shutdown();
     }
 
@@ -2166,7 +2107,7 @@ if(!window.__klyroSpeedHooked){{
                 creating.insert(tab_id);
             }
 
-            let display = get_xdisplay().cast();
+            let display = x11::klyro_display();
             // Container filho de 24 bits dentro da janela GTK4 de 32 bits (resolve BadMatch/visual mismatch no X11).
             // Abas criadas em segundo plano nascem desmapeadas (evita piscar a janela inteira).
             let host_xid = x11::create_host_window_24bit(
@@ -2272,7 +2213,7 @@ if(!window.__klyroSpeedHooked){{
             if let Ok(mut act) = self.active_tab.lock() {
                 *act = active;
             }
-            let display = get_xdisplay().cast();
+            let display = x11::klyro_display();
             let rect = self.viewport.lock().map(|g| *g).unwrap_or_default();
             let hosts = self
                 .host_windows
@@ -2348,11 +2289,8 @@ pub struct CefHost {
     active_handles: HashMap<TabId, bool>,
 }
 
-/// Processa eventos pendentes do CEF sem manter borrow no `CefHost` (evita reentrância com GTK4).
-pub fn pump_cef_work() {
-    #[cfg(feature = "cef-backend")]
-    backend::pump_cef_work_guarded();
-}
+/// No-op: com `multi_threaded_message_loop: 1`, o CEF executa o próprio loop em thread dedicada.
+pub fn pump_cef_work() {}
 
 impl CefHost {
     pub fn new(config: &KlyroConfig, _paths: &KlyroPaths, adblock: AdblockEngine) -> Self {
@@ -2625,7 +2563,7 @@ impl CefHost {
                 pending_close.insert(tab_id);
             }
             if let Some(host_win) = self.real.host_windows.lock().ok().and_then(|mut m| m.remove(&tab_id)) {
-                let dpy = cef::get_xdisplay().cast();
+                let dpy = crate::platform::x11::klyro_display();
                 // Esconde imediatamente, mas só destrói em `on_before_close` (evita crash do processo GPU).
                 crate::platform::x11::set_window_visible(dpy, host_win, false);
                 if removed.is_some() || in_flight {
@@ -2787,7 +2725,7 @@ impl CefHost {
                 }
             }
             if let Some(xid) = gtk_xid {
-                crate::platform::x11::set_input_focus(cef::get_xdisplay().cast(), xid);
+                crate::platform::x11::set_input_focus(crate::platform::x11::klyro_display(), xid);
             }
         }
         let _ = gtk_xid;
@@ -2806,7 +2744,7 @@ impl CefHost {
             {
                 let xid = host.window_handle();
                 if xid != 0 {
-                    crate::platform::x11::set_input_focus(cef::get_xdisplay().cast(), xid);
+                    crate::platform::x11::set_input_focus(crate::platform::x11::klyro_display(), xid);
                 }
                 host.set_focus(1);
             }
@@ -2926,7 +2864,7 @@ if(uEl&&user){{setVal(uEl,user);}}
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let dpy = cef::get_xdisplay().cast();
+            let dpy = crate::platform::x11::klyro_display();
             if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
                 for (_, w) in pending.drain() {
                     crate::platform::x11::destroy_window(dpy, w);

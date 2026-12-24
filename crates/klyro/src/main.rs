@@ -96,6 +96,9 @@ fn main() {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "cef-backend"))]
+    platform::x11::init_threads();
+
     let cli_urls = collect_cli_urls();
     let app = adw::Application::builder()
         .application_id("br.klyro.Browser")

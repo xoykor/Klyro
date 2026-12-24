@@ -118,6 +118,8 @@ pub mod x11 {
         ) -> std::os::raw::c_int;
         fn XSync(display: *mut Display, discard: std::os::raw::c_int) -> std::os::raw::c_int;
         fn XFlush(display: *mut Display) -> std::os::raw::c_int;
+        fn XInitThreads() -> std::os::raw::c_int;
+        fn XOpenDisplay(name: *const std::os::raw::c_char) -> *mut Display;
         fn XkbKeycodeToKeysym(
             display: *mut Display,
             kc: std::os::raw::c_uchar,
@@ -223,6 +225,19 @@ pub mod x11 {
             XSetInputFocus(display, win as Window, REVERT_TO_PARENT, CURRENT_TIME);
             XFlush(display);
         }
+    }
+
+    /// Inicializa suporte thread-safe do libX11 antes de GTK4 e CEF iniciarem.
+    pub fn init_threads() {
+        unsafe {
+            XInitThreads();
+        }
+    }
+
+    /// Conexão X11 dedicada à thread principal GTK4 (nunca compartilha o `XDisplay*` interno do CEF).
+    pub fn klyro_display() -> *mut c_void {
+        static DPY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *DPY.get_or_init(|| unsafe { XOpenDisplay(std::ptr::null()) as usize }) as *mut c_void
     }
 
     /// Converte um keycode X11 em keysym usando o mapa XKB ativo.
