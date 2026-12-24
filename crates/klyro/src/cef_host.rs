@@ -316,7 +316,7 @@ mod backend {
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        gtk::glib::MainContext::default().invoke(|| {
+                        gtk::glib::idle_add_once(|| {
                             CEF_WORK_SCHEDULED.store(false, Ordering::Release);
                             pump_cef_work_guarded();
                         });
@@ -326,15 +326,13 @@ mod backend {
                     .is_ok()
                 {
                     let clamped = (delay_ms as u64).clamp(1, 33);
-                    gtk::glib::MainContext::default().invoke(move || {
-                        gtk::glib::timeout_add_local_once(
-                            std::time::Duration::from_millis(clamped),
-                            || {
-                                CEF_TIMER_SCHEDULED.store(false, Ordering::Release);
-                                pump_cef_work_guarded();
-                            },
-                        );
-                    });
+                    gtk::glib::timeout_add_once(
+                        std::time::Duration::from_millis(clamped),
+                        || {
+                            CEF_TIMER_SCHEDULED.store(false, Ordering::Release);
+                            pump_cef_work_guarded();
+                        },
+                    );
                 }
             }
         }
