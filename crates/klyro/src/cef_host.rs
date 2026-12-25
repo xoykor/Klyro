@@ -5,16 +5,31 @@ use std::sync::mpsc::{self, Receiver, Sender};
 /// Atalhos de navegação encaminhados do CEF para a interface GTK4 quando o viewport tem foco X11.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserShortcut {
+    NextTab,
+    PrevTab,
+    SwitchToTab(usize),
+    SwitchToLastTab,
     CloseTab,
     NewTab,
     NewIncognitoTab,
     ReopenClosedTab,
     FocusUrlBar,
     Reload,
+    HardReload,
+    GoBack,
+    GoForward,
+    GoHome,
+    FindInPage,
+    Print,
+    SavePage,
+    ViewSource,
     ToggleBookmark,
     ToggleSidebar,
+    ToggleFullscreen,
     OpenHistory,
+    OpenBookmarks,
     OpenDownloads,
+    OpenSettings,
     OpenDevTools,
     OpenPasswords,
     VideoSpeedDown,
@@ -1621,23 +1636,57 @@ if(!window.__klyroSpeedHooked){{
                     if let Ok(mut pending) = self.shared.pending_dead_key.lock() {
                         *pending = None;
                     }
-                    if ev.type_ != KeyEventType::RAWKEYDOWN || !ctrl || alt {
+                    if ev.type_ != KeyEventType::RAWKEYDOWN || (ctrl && alt) {
+                        return 0;
+                    }
+                    if alt {
+                        let shortcut = if !shift {
+                            match ev.windows_key_code {
+                                0x25 => Some(BrowserShortcut::GoBack),      // Alt+Left
+                                0x27 => Some(BrowserShortcut::GoForward),   // Alt+Right
+                                0x24 => Some(BrowserShortcut::GoHome),      // Alt+Home
+                                0x44 => Some(BrowserShortcut::FocusUrlBar), // Alt+D
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(sc) = shortcut {
+                            let _ = self.shared.tx.send(BrowserEvent::ShortcutRequested(sc));
+                            return 1;
+                        }
                         return 0;
                     }
                     let shortcut = match (shift, ev.windows_key_code) {
-                        (false, 0x57) => Some(BrowserShortcut::CloseTab),
-                        (false, 0x54) => Some(BrowserShortcut::NewTab),
-                        (true, 0x54) => Some(BrowserShortcut::ReopenClosedTab),
-                        (true, 0x4E) => Some(BrowserShortcut::NewIncognitoTab),
-                        (false, 0x4C) => Some(BrowserShortcut::FocusUrlBar),
-                        (false, 0x52) => Some(BrowserShortcut::Reload),
-                        (false, 0x44) => Some(BrowserShortcut::ToggleBookmark),
-                        (false, 0x42) => Some(BrowserShortcut::ToggleSidebar),
-                        (false, 0x48) => Some(BrowserShortcut::OpenHistory),
-                        (false, 0x4A) => Some(BrowserShortcut::OpenDownloads),
-                        (true, 0x50) => Some(BrowserShortcut::OpenPasswords),
-                        (false, 0xDB) => Some(BrowserShortcut::VideoSpeedDown),
-                        (false, 0xDD) => Some(BrowserShortcut::VideoSpeedUp),
+                        (false, 0x09) | (false, 0x22) => Some(BrowserShortcut::NextTab), // Ctrl+Tab / Ctrl+PageDown
+                        (true, 0x09) | (false, 0x21) => Some(BrowserShortcut::PrevTab),  // Ctrl+Shift+Tab / Ctrl+PageUp
+                        (false, 0x31..=0x38) => {
+                            Some(BrowserShortcut::SwitchToTab((ev.windows_key_code - 0x31) as usize))
+                        }
+                        (false, 0x39) => Some(BrowserShortcut::SwitchToLastTab), // Ctrl+9
+                        (false, 0x57) | (false, 0x73) => Some(BrowserShortcut::CloseTab), // Ctrl+W / Ctrl+F4
+                        (false, 0x54) => Some(BrowserShortcut::NewTab),          // Ctrl+T
+                        (true, 0x54) => Some(BrowserShortcut::ReopenClosedTab),  // Ctrl+Shift+T
+                        (true, 0x4E) => Some(BrowserShortcut::NewIncognitoTab),  // Ctrl+Shift+N
+                        (false, 0x4C) | (false, 0x4B) | (false, 0x45) => {
+                            Some(BrowserShortcut::FocusUrlBar) // Ctrl+L / Ctrl+K / Ctrl+E
+                        }
+                        (false, 0x52) => Some(BrowserShortcut::Reload), // Ctrl+R
+                        (true, 0x52) | (false, 0x74) => Some(BrowserShortcut::HardReload), // Ctrl+Shift+R / Ctrl+F5
+                        (false, 0x44) => Some(BrowserShortcut::ToggleBookmark), // Ctrl+D
+                        (false, 0x42) => Some(BrowserShortcut::ToggleSidebar),  // Ctrl+B
+                        (false, 0x48) | (true, 0x2E) => Some(BrowserShortcut::OpenHistory), // Ctrl+H / Ctrl+Shift+Delete
+                        (false, 0x4A) => Some(BrowserShortcut::OpenDownloads),  // Ctrl+J
+                        (false, 0x46) => Some(BrowserShortcut::FindInPage),     // Ctrl+F
+                        (false, 0x50) => Some(BrowserShortcut::Print),          // Ctrl+P
+                        (true, 0x50) => Some(BrowserShortcut::OpenPasswords),   // Ctrl+Shift+P
+                        (false, 0x53) => Some(BrowserShortcut::SavePage),       // Ctrl+S
+                        (false, 0x55) => Some(BrowserShortcut::ViewSource),     // Ctrl+U
+                        (true, 0x49) => Some(BrowserShortcut::OpenDevTools),    // Ctrl+Shift+I
+                        (true, 0x4F) => Some(BrowserShortcut::OpenBookmarks),   // Ctrl+Shift+O
+                        (false, 0xBC) => Some(BrowserShortcut::OpenSettings),   // Ctrl+,
+                        (false, 0xDB) => Some(BrowserShortcut::VideoSpeedDown), // Ctrl+[
+                        (false, 0xDD) => Some(BrowserShortcut::VideoSpeedUp),   // Ctrl+]
                         _ => None,
                     };
                     if let Some(sc) = shortcut {
@@ -1661,8 +1710,10 @@ if(!window.__klyroSpeedHooked){{
 
                 if ev.type_ == KeyEventType::RAWKEYDOWN && !shift {
                     let shortcut = match ev.windows_key_code {
-                        0x74 => Some(BrowserShortcut::Reload),       // F5
-                        0x7B => Some(BrowserShortcut::OpenDevTools), // F12
+                        0x74 => Some(BrowserShortcut::Reload),           // F5
+                        0x75 => Some(BrowserShortcut::FocusUrlBar),      // F6
+                        0x7A => Some(BrowserShortcut::ToggleFullscreen), // F11
+                        0x7B => Some(BrowserShortcut::OpenDevTools),     // F12
                         _ => None,
                     };
                     if let Some(sc) = shortcut {
@@ -2461,6 +2512,88 @@ impl CefHost {
             }
         }
         let _ = tab_id;
+    }
+
+    pub fn reload_ignore_cache(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::ImplBrowser;
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser {
+                browser.reload_ignore_cache();
+            }
+        }
+        let _ = tab_id;
+    }
+
+    pub fn print(&self, tab_id: TabId) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(host) = browser.host()
+            {
+                host.print();
+            }
+        }
+        let _ = tab_id;
+    }
+
+    pub fn save_page(&self, tab_id: TabId, url: &str) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(host) = browser.host()
+            {
+                let cef_url = cef::CefString::from(url);
+                host.start_download(Some(&cef_url));
+            }
+        }
+        let _ = (tab_id, url);
+    }
+
+    pub fn find(
+        &self,
+        tab_id: TabId,
+        text: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(host) = browser.host()
+            {
+                let q = cef::CefString::from(text);
+                host.find(
+                    Some(&q),
+                    i32::from(forward),
+                    i32::from(match_case),
+                    i32::from(find_next),
+                );
+            }
+        }
+        let _ = (tab_id, text, forward, match_case, find_next);
+    }
+
+    pub fn stop_finding(&self, tab_id: TabId, clear_selection: bool) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let browser = self.real.browsers.lock().ok().and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(host) = browser.host()
+            {
+                host.stop_finding(i32::from(clear_selection));
+            }
+        }
+        let _ = (tab_id, clear_selection);
     }
 
     pub fn set_audio_muted(&self, tab_id: TabId, muted: bool) {
