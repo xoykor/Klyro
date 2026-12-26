@@ -453,8 +453,9 @@ mod backend {
         browsers: Arc<Mutex<HashMap<TabId, Browser>>>,
         creating_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
         pending_close_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
+        host_win: u64,
         host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
-        pending_destroy_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        pending_destroy_windows: Arc<Mutex<std::collections::HashSet<u64>>>,
         last_visible: Arc<Mutex<HashMap<TabId, bool>>>,
         active_tab: Arc<Mutex<Option<TabId>>>,
         viewport: Arc<Mutex<ViewportRect>>,
@@ -490,6 +491,9 @@ mod backend {
                     .map(|mut s| s.remove(&self.shared.tab_id))
                     .unwrap_or(false);
                 if should_close {
+                    if self.shared.host_win != 0 {
+                        x11::set_window_visible(get_xdisplay().cast(), self.shared.host_win, false);
+                    }
                     if let Some(host) = cloned.host() {
                         host.was_hidden(1);
                         host.close_browser(1);
@@ -519,16 +523,16 @@ mod backend {
                             rect.width,
                             rect.height,
                         );
-                        if let Some(&host_win) = self
-                            .shared
-                            .host_windows
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&self.shared.tab_id).copied())
-                            .as_ref()
-                        {
-                            x11::move_resize_window(display, host_win, rect.x, rect.y, rect.width, rect.height);
-                            x11::set_window_visible(display, host_win, is_active);
+                        if self.shared.host_win != 0 {
+                            x11::move_resize_window(
+                                display,
+                                self.shared.host_win,
+                                rect.x,
+                                rect.y,
+                                rect.width,
+                                rect.height,
+                            );
+                            x11::set_window_visible(display, self.shared.host_win, is_active);
                         }
                         x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
                     }
@@ -537,6 +541,9 @@ mod backend {
                         vis.insert(self.shared.tab_id, is_active);
                     }
                     host.was_hidden(i32::from(!is_active));
+                    if is_active {
+                        host.was_resized();
+                    }
                     if self.shared.gtk_holds_focus.load(Ordering::Relaxed) {
                         host.set_focus(0);
                     }
@@ -556,7 +563,9 @@ mod backend {
                         map.remove(&self.shared.tab_id);
                     }
                 }
-                if let Ok(mut vis) = self.shared.last_visible.lock() {
+                if removed_ours
+                    && let Ok(mut vis) = self.shared.last_visible.lock()
+                {
                     vis.remove(&self.shared.tab_id);
                 }
                 if removed_ours
@@ -564,29 +573,38 @@ mod backend {
                 {
                     sp.remove(&self.shared.tab_id);
                 }
-                // Destrói o container X11 de 24 bits SOMENTE após o Chromium encerrar a superfície EGL/GPU,
-                // evitando `eglSwapBuffers: Failed to retrieve the size of the parent window` e crash da GPU.
-                if let Some(host_win) = self
-                    .shared
-                    .pending_destroy_windows
-                    .lock()
-                    .ok()
-                    .and_then(|mut m| m.remove(&self.shared.tab_id))
-                {
-                    x11::destroy_window(get_xdisplay().cast(), host_win);
-                } else if removed_ours
-                    && let Some(host_win) = self
+                // Destrói o container X11 de 24 bits pertencente a ESTE browser SOMENTE após o Chromium
+                // encerrar a superfície EGL/GPU (evita colisão de XIDs ao hibernar/acordar a mesma aba).
+                let my_host = self.shared.host_win;
+                if my_host != 0 {
+                    let was_pending = self
+                        .shared
+                        .pending_destroy_windows
+                        .lock()
+                        .ok()
+                        .map(|mut s| s.remove(&my_host))
+                        .unwrap_or(false);
+                    let removed_from_active = self
                         .shared
                         .host_windows
                         .lock()
                         .ok()
-                        .and_then(|mut m| m.remove(&self.shared.tab_id))
-                {
-                    // Página fechou a si mesma via `window.close()`
-                    x11::destroy_window(get_xdisplay().cast(), host_win);
-                    let _ = self.shared.tx.send(BrowserEvent::BrowserClosed {
-                        tab_id: self.shared.tab_id,
-                    });
+                        .map(|mut m| {
+                            if m.get(&self.shared.tab_id) == Some(&my_host) {
+                                m.remove(&self.shared.tab_id);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    x11::destroy_window(get_xdisplay().cast(), my_host);
+                    if !was_pending && removed_from_active && removed_ours {
+                        // Página fechou a si mesma via `window.close()`
+                        let _ = self.shared.tx.send(BrowserEvent::BrowserClosed {
+                            tab_id: self.shared.tab_id,
+                        });
+                    }
                 }
             }
 
@@ -2047,7 +2065,7 @@ if(!window.__klyroSpeedHooked){{
         pub creating_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
         pub pending_close_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
         pub host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
-        pub pending_destroy_windows: Arc<Mutex<HashMap<TabId, u64>>>,
+        pub pending_destroy_windows: Arc<Mutex<std::collections::HashSet<u64>>>,
         pub last_visible: Arc<Mutex<HashMap<TabId, bool>>>,
         pub active_tab: Arc<Mutex<Option<TabId>>>,
         pub viewport: Arc<Mutex<ViewportRect>>,
@@ -2077,7 +2095,7 @@ if(!window.__klyroSpeedHooked){{
                 creating_tabs: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 pending_close_tabs: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 host_windows: Arc::new(Mutex::new(HashMap::new())),
-                pending_destroy_windows: Arc::new(Mutex::new(HashMap::new())),
+                pending_destroy_windows: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 last_visible: Arc::new(Mutex::new(HashMap::new())),
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
@@ -2171,8 +2189,18 @@ if(!window.__klyroSpeedHooked){{
                 start_visible,
             );
             if host_xid != 0 {
-                if let Ok(mut hw) = self.host_windows.lock() {
-                    hw.insert(tab_id, host_xid);
+                let prev_host = self
+                    .host_windows
+                    .lock()
+                    .ok()
+                    .and_then(|mut hw| hw.insert(tab_id, host_xid));
+                if let Some(old_win) = prev_host
+                    && old_win != host_xid
+                {
+                    x11::set_window_visible(display, old_win, false);
+                    if let Ok(mut pending) = self.pending_destroy_windows.lock() {
+                        pending.insert(old_win);
+                    }
                 }
             }
             let effective_parent = if host_xid != 0 { host_xid } else { parent_xid };
@@ -2204,6 +2232,7 @@ if(!window.__klyroSpeedHooked){{
                 browsers: Arc::clone(&self.browsers),
                 creating_tabs: Arc::clone(&self.creating_tabs),
                 pending_close_tabs: Arc::clone(&self.pending_close_tabs),
+                host_win: host_xid,
                 host_windows: Arc::clone(&self.host_windows),
                 pending_destroy_windows: Arc::clone(&self.pending_destroy_windows),
                 last_visible: Arc::clone(&self.last_visible),
@@ -2271,55 +2300,62 @@ if(!window.__klyroSpeedHooked){{
                 .lock()
                 .map(|m| m.clone())
                 .unwrap_or_default();
+
+            // 1. Garante que TODOS os containers X11 inativos (inclusive os ainda em criação/hibernando)
+            //    sejam desmapeados, e que o container ativo esteja sempre redimensionado e no topo do Z-order.
+            //    Isso impede que um container cinza (#18181b) de uma aba em criação cubra a aba ativa.
+            for (&id, &host_win) in &hosts {
+                if active != Some(id) {
+                    x11::set_window_visible(display, host_win, false);
+                }
+            }
+            if let Some(act_id) = active
+                && let Some(&host_win) = hosts.get(&act_id)
+            {
+                x11::move_resize_window(
+                    display,
+                    host_win,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+                x11::set_window_visible(display, host_win, true);
+            }
+
             let entries: Vec<(TabId, Browser)> = self
                 .browsers
                 .lock()
                 .map(|m| m.iter().map(|(&id, b)| (id, b.clone())).collect())
                 .unwrap_or_default();
-            let mut prev_vis = self
-                .last_visible
-                .lock()
-                .map(|m| m.clone())
-                .unwrap_or_default();
-            let mut new_vis = HashMap::with_capacity(entries.len());
 
             for (id, browser) in entries {
                 if let Some(host) = browser.host() {
                     let xid = host.window_handle();
                     let show = active == Some(id);
-                    let was_shown = prev_vis.remove(&id);
+                    let was_shown = self
+                        .last_visible
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&id).copied());
                     let vis_changed = was_shown != Some(show);
-                    if let Some(&host_win) = hosts.get(&id) {
-                        if show {
-                            x11::move_resize_window(
-                                display,
-                                host_win,
-                                rect.x,
-                                rect.y,
-                                rect.width,
-                                rect.height,
-                            );
-                        }
-                        if vis_changed {
-                            x11::set_window_visible(display, host_win, show);
-                        }
-                    }
                     if show {
                         x11::move_resize_window(display, xid, 0, 0, rect.width, rect.height);
+                        x11::set_window_visible(display, xid, true);
+                    } else if vis_changed {
+                        x11::set_window_visible(display, xid, false);
                     }
                     if vis_changed {
-                        x11::set_window_visible(display, xid, show);
                         host.was_hidden(i32::from(!show));
                         if show {
                             // Força o compositor Viz/XWayland a repintar a superfície ao voltar para a aba.
                             host.was_resized();
                         }
                     }
-                    new_vis.insert(id, show);
+                    if let Ok(mut vis) = self.last_visible.lock() {
+                        vis.insert(id, show);
+                    }
                 }
-            }
-            if let Ok(mut vis) = self.last_visible.lock() {
-                *vis = new_vis;
             }
         }
     }
@@ -2417,17 +2453,24 @@ impl CefHost {
     ) {
         #[cfg(feature = "cef-backend")]
         {
-            let already_exists = self
+            let is_creating = self
                 .real
-                .browsers
+                .creating_tabs
                 .lock()
-                .map(|m| m.contains_key(&tab_id))
-                .unwrap_or(false)
+                .map(|m| m.contains(&tab_id))
+                .unwrap_or(false);
+            if is_creating
+                && let Ok(mut pending_close) = self.real.pending_close_tabs.lock()
+            {
+                // Se o usuário clicou na aba enquanto ela ainda estava sendo criada, cancela o fechamento pendente.
+                pending_close.remove(&tab_id);
+            }
+            let already_exists = is_creating
                 || self
                     .real
-                    .creating_tabs
+                    .browsers
                     .lock()
-                    .map(|m| m.contains(&tab_id))
+                    .map(|m| m.contains_key(&tab_id))
                     .unwrap_or(false);
             if !already_exists && let Some(xid) = parent_xid {
                 self.real.create_browser(
@@ -2701,7 +2744,7 @@ impl CefHost {
                 crate::platform::x11::set_window_visible(dpy, host_win, false);
                 if removed.is_some() || in_flight {
                     if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
-                        pending.insert(tab_id, host_win);
+                        pending.insert(host_win);
                     }
                 } else {
                     crate::platform::x11::destroy_window(dpy, host_win);
@@ -2999,7 +3042,7 @@ if(uEl&&user){{setVal(uEl,user);}}
             }
             let dpy = crate::platform::x11::klyro_display();
             if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
-                for (_, w) in pending.drain() {
+                for w in pending.drain() {
                     crate::platform::x11::destroy_window(dpy, w);
                 }
             }
