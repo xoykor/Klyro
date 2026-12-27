@@ -36,6 +36,15 @@ pub enum BrowserShortcut {
     VideoSpeedUp,
 }
 
+/// Modo do seletor de arquivos solicitado por páginas web (`<input type="file">`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDialogKind {
+    Open,
+    OpenMultiple,
+    OpenFolder,
+    Save,
+}
+
 /// Eventos emitidos pelo motor CEF (Chromium) para a interface nativa GTK4.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -55,6 +64,13 @@ pub enum BrowserEvent {
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
     PermissionRequested { request_id: u64, origin: String, permissions: Vec<String> },
+    FileDialogRequested {
+        request_id: u64,
+        kind: FileDialogKind,
+        title: String,
+        default_path: String,
+        accept_filters: Vec<String>,
+    },
     BrowserClosed { tab_id: TabId },
     BrowserFocused,
 }
@@ -467,6 +483,8 @@ mod backend {
         site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
         pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         next_perm_id: Arc<AtomicU64>,
+        pending_file_dialogs: Arc<Mutex<HashMap<u64, FileDialogCallback>>>,
+        next_dialog_id: Arc<AtomicU64>,
         video_speeds: Arc<Mutex<HashMap<TabId, f64>>>,
         pending_dead_key: Arc<Mutex<Option<klyro_core::DeadKey>>>,
     }
@@ -2016,6 +2034,54 @@ if(!window.__klyroSpeedHooked){{
         }
     }
 
+    wrap_dialog_handler! {
+        struct KlyroDialog {
+            shared: TabShared,
+        }
+
+        impl DialogHandler {
+            fn on_file_dialog(
+                &self,
+                _browser: Option<&mut Browser>,
+                mode: FileDialogMode,
+                title: Option<&CefString>,
+                default_file_path: Option<&CefString>,
+                accept_filters: Option<&mut CefStringList>,
+                _accept_extensions: Option<&mut CefStringList>,
+                _accept_descriptions: Option<&mut CefStringList>,
+                callback: Option<&mut FileDialogCallback>,
+            ) -> ::std::os::raw::c_int {
+                let Some(callback) = callback else { return 0 };
+                let kind = if mode == FileDialogMode::OPEN_MULTIPLE {
+                    FileDialogKind::OpenMultiple
+                } else if mode == FileDialogMode::OPEN_FOLDER {
+                    FileDialogKind::OpenFolder
+                } else if mode == FileDialogMode::SAVE {
+                    FileDialogKind::Save
+                } else {
+                    FileDialogKind::Open
+                };
+                let title = title.map(|t| t.to_string()).unwrap_or_default();
+                let default_path = default_file_path.map(|p| p.to_string()).unwrap_or_default();
+                let accept_filters: Vec<String> = accept_filters
+                    .map(|l| l.clone().into_iter().collect())
+                    .unwrap_or_default();
+                let request_id = self.shared.next_dialog_id.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut pending) = self.shared.pending_file_dialogs.lock() {
+                    pending.insert(request_id, callback.clone());
+                }
+                let _ = self.shared.tx.send(BrowserEvent::FileDialogRequested {
+                    request_id,
+                    kind,
+                    title,
+                    default_path,
+                    accept_filters,
+                });
+                1
+            }
+        }
+    }
+
     wrap_client! {
         struct KlyroClient {
             life_span: LifeSpanHandler,
@@ -2027,6 +2093,7 @@ if(!window.__klyroSpeedHooked){{
             keyboard: KeyboardHandler,
             focus: FocusHandler,
             permission: PermissionHandler,
+            dialog: DialogHandler,
         }
 
         impl Client {
@@ -2057,6 +2124,9 @@ if(!window.__klyroSpeedHooked){{
             fn permission_handler(&self) -> Option<PermissionHandler> {
                 Some(self.permission.clone())
             }
+            fn dialog_handler(&self) -> Option<DialogHandler> {
+                Some(self.dialog.clone())
+            }
         }
     }
 
@@ -2076,6 +2146,8 @@ if(!window.__klyroSpeedHooked){{
         pub site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
         pub pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         pub next_perm_id: Arc<AtomicU64>,
+        pub pending_file_dialogs: Arc<Mutex<HashMap<u64, FileDialogCallback>>>,
+        pub next_dialog_id: Arc<AtomicU64>,
         pub video_speeds: Arc<Mutex<HashMap<TabId, f64>>>,
         pub incognito_ctx: Option<RequestContext>,
     }
@@ -2106,6 +2178,8 @@ if(!window.__klyroSpeedHooked){{
                 site_permissions: Arc::new(Mutex::new(config.allowed_site_permissions.clone())),
                 pending_permissions: Arc::new(Mutex::new(HashMap::new())),
                 next_perm_id: Arc::new(AtomicU64::new(1)),
+                pending_file_dialogs: Arc::new(Mutex::new(HashMap::new())),
+                next_dialog_id: Arc::new(AtomicU64::new(1)),
                 video_speeds: Arc::new(Mutex::new(HashMap::new())),
                 incognito_ctx,
             };
@@ -2246,6 +2320,8 @@ if(!window.__klyroSpeedHooked){{
                 site_permissions: Arc::clone(&self.site_permissions),
                 pending_permissions: Arc::clone(&self.pending_permissions),
                 next_perm_id: Arc::clone(&self.next_perm_id),
+                pending_file_dialogs: Arc::clone(&self.pending_file_dialogs),
+                next_dialog_id: Arc::clone(&self.next_dialog_id),
                 video_speeds: Arc::clone(&self.video_speeds),
                 pending_dead_key: Arc::new(Mutex::new(None)),
             };
@@ -2259,7 +2335,8 @@ if(!window.__klyroSpeedHooked){{
                 KlyroContextMenu::new(shared.clone()),
                 KlyroKeyboard::new(shared.clone()),
                 KlyroFocus::new(shared.clone()),
-                KlyroPermission::new(shared),
+                KlyroPermission::new(shared.clone()),
+                KlyroDialog::new(shared),
             );
             let url_cef = CefString::from(url);
 
@@ -2846,6 +2923,34 @@ impl CefHost {
             }
         }
         let _ = (request_id, allow);
+    }
+
+    pub fn respond_file_dialog(&self, request_id: u64, paths: Option<Vec<String>>) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::ImplFileDialogCallback;
+            let callback = self
+                .real
+                .pending_file_dialogs
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&request_id));
+            if let Some(callback) = callback {
+                if let Some(paths) = paths
+                    && !paths.is_empty()
+                {
+                    let mut list = cef::CefStringList::new();
+                    for p in paths {
+                        list.append(&p);
+                    }
+                    callback.cont(Some(&mut list));
+                } else {
+                    callback.cancel();
+                }
+            }
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        let _ = (request_id, paths);
     }
 
     pub fn zoom_delta(&self, tab_id: TabId, delta: i32) -> Option<u32> {

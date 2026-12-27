@@ -6,7 +6,7 @@ mod favicons;
 pub mod state;
 mod theme_store;
 
-use crate::cef_host::{BrowserShortcut, CefHost, ViewportRect};
+use crate::cef_host::{BrowserShortcut, CefHost, FileDialogKind, ViewportRect};
 use crate::platform::extract_xid;
 use adw::prelude::*;
 use favicons::FaviconCache;
@@ -3961,6 +3961,131 @@ pub fn build_window(
                     } => {
                         if let Ok(vault) = state.borrow_mut().ensure_vault() {
                             let _ = vault.upsert(&origin, &username, &password, "");
+                        }
+                    }
+                    BrowserEvent::FileDialogRequested {
+                        request_id,
+                        kind,
+                        title,
+                        default_path,
+                        accept_filters,
+                    } => {
+                        let fallback_title = match kind {
+                            FileDialogKind::Open => "Selecionar arquivo",
+                            FileDialogKind::OpenMultiple => "Selecionar arquivos",
+                            FileDialogKind::OpenFolder => "Selecionar pasta",
+                            FileDialogKind::Save => "Salvar arquivo",
+                        };
+                        let dialog_title = if title.trim().is_empty() {
+                            fallback_title
+                        } else {
+                            title.as_str()
+                        };
+                        let dialog = gtk::FileDialog::builder()
+                            .title(dialog_title)
+                            .modal(true)
+                            .build();
+                        if !accept_filters.is_empty() && kind != FileDialogKind::OpenFolder {
+                            let store = gtk::gio::ListStore::new::<gtk::FileFilter>();
+                            let accepted = gtk::FileFilter::new();
+                            accepted.set_name(Some("Arquivos aceitos"));
+                            let mut has_rule = false;
+                            for f in &accept_filters {
+                                let t = f.trim();
+                                if let Some(ext) = t.strip_prefix('.') {
+                                    if !ext.is_empty() {
+                                        accepted.add_suffix(ext);
+                                        has_rule = true;
+                                    }
+                                } else if t.contains('/') {
+                                    accepted.add_mime_type(t);
+                                    has_rule = true;
+                                }
+                            }
+                            if has_rule {
+                                store.append(&accepted);
+                            }
+                            let all = gtk::FileFilter::new();
+                            all.set_name(Some("Todos os arquivos"));
+                            all.add_pattern("*");
+                            store.append(&all);
+                            dialog.set_filters(Some(&store));
+                            if has_rule {
+                                dialog.set_default_filter(Some(&accepted));
+                            } else {
+                                dialog.set_default_filter(Some(&all));
+                            }
+                        }
+                        if kind == FileDialogKind::Save && !default_path.trim().is_empty() {
+                            let name = std::path::Path::new(&default_path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(default_path.as_str());
+                            dialog.set_initial_name(Some(name));
+                        }
+                        let host_fd = cef_host.clone();
+                        match kind {
+                            FileDialogKind::Open => {
+                                dialog.open(
+                                    Some(&win_w),
+                                    gtk::gio::Cancellable::NONE,
+                                    move |res| {
+                                        let paths = res
+                                            .ok()
+                                            .and_then(|f| f.path())
+                                            .map(|p| vec![p.to_string_lossy().to_string()]);
+                                        host_fd.borrow().respond_file_dialog(request_id, paths);
+                                    },
+                                );
+                            }
+                            FileDialogKind::OpenMultiple => {
+                                dialog.open_multiple(
+                                    Some(&win_w),
+                                    gtk::gio::Cancellable::NONE,
+                                    move |res| {
+                                        let paths = res.ok().map(|model| {
+                                            let mut out = Vec::new();
+                                            for i in 0..model.n_items() {
+                                                if let Some(obj) = model.item(i)
+                                                    && let Ok(file) =
+                                                        obj.downcast::<gtk::gio::File>()
+                                                    && let Some(p) = file.path()
+                                                {
+                                                    out.push(p.to_string_lossy().to_string());
+                                                }
+                                            }
+                                            out
+                                        });
+                                        host_fd.borrow().respond_file_dialog(request_id, paths);
+                                    },
+                                );
+                            }
+                            FileDialogKind::OpenFolder => {
+                                dialog.select_folder(
+                                    Some(&win_w),
+                                    gtk::gio::Cancellable::NONE,
+                                    move |res| {
+                                        let paths = res
+                                            .ok()
+                                            .and_then(|f| f.path())
+                                            .map(|p| vec![p.to_string_lossy().to_string()]);
+                                        host_fd.borrow().respond_file_dialog(request_id, paths);
+                                    },
+                                );
+                            }
+                            FileDialogKind::Save => {
+                                dialog.save(
+                                    Some(&win_w),
+                                    gtk::gio::Cancellable::NONE,
+                                    move |res| {
+                                        let paths = res
+                                            .ok()
+                                            .and_then(|f| f.path())
+                                            .map(|p| vec![p.to_string_lossy().to_string()]);
+                                        host_fd.borrow().respond_file_dialog(request_id, paths);
+                                    },
+                                );
+                            }
                         }
                     }
                     BrowserEvent::PermissionRequested {
