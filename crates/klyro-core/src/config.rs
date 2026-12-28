@@ -58,6 +58,12 @@ impl SearchEngine {
     }
 }
 
+/// Servidores DNS-over-HTTPS (RFC 8484) em ordem de prioridade:
+/// 1º Cloudflare (`1.1.1.1`) como principal, 2º Google (`8.8.8.8`) como fallback automático.
+/// O uso de IPs literais com certificado TLS SAN dispensa bootstrap pelo DNS da operadora.
+pub const DEFAULT_DOH_TEMPLATES: &str =
+    "https://1.1.1.1/dns-query{?dns} https://8.8.8.8/dns-query{?dns}";
+
 /// Configurações persistidas em `~/.config/klyro/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +90,9 @@ pub struct KlyroConfig {
 
     /// Esconde prateleiras, cards, abas e botões do YouTube Shorts (com efeito imediato).
     pub block_youtube_shorts: bool,
+
+    /// Usa DNS-over-HTTPS nativo com Cloudflare (`1.1.1.1`) como primário e Google (`8.8.8.8`) como fallback.
+    pub secure_dns_enabled: bool,
 
     /// Hibernação automática de abas inativas (padrão: 10 minutos).
     pub hibernation_enabled: bool,
@@ -116,6 +125,7 @@ impl Default for KlyroConfig {
             adblock_allowlist: BTreeSet::new(),
             allowed_site_permissions: BTreeMap::new(),
             block_youtube_shorts: true,
+            secure_dns_enabled: true,
             hibernation_enabled: true,
             hibernation_minutes: 10,
             hardware_video_decode: true,

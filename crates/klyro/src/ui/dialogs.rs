@@ -1818,6 +1818,13 @@ pub fn build_settings_content(
         .active(cfg.block_youtube_shorts)
         .build();
     priv_group.add(&block_shorts_row);
+
+    let secure_dns_row = adw::SwitchRow::builder()
+        .title("DNS seguro: Cloudflare 1.1.1.1 + Google 8.8.8.8")
+        .subtitle("Usa 1.1.1.1 como DNS principal e 8.8.8.8 como fallback automático via DoH")
+        .active(cfg.secure_dns_enabled)
+        .build();
+    priv_group.add(&secure_dns_row);
     page.append(&priv_group);
 
     // ==================== 4. Desempenho & Sessão ====================
@@ -2245,6 +2252,20 @@ pub fn build_settings_content(
                 st.persist_config();
             }
             apply_shorts(active);
+        });
+    }
+    {
+        let state = state.clone();
+        secure_dns_row.connect_active_notify(move |r| {
+            let active = r.is_active();
+            let cef_cache_dir = {
+                let mut st = state.borrow_mut();
+                st.config.secure_dns_enabled = active;
+                st.persist_config();
+                st.paths.cef_cache_dir.clone()
+            };
+            klyro_core::sync_cef_local_state_dns(&cef_cache_dir, active);
+            crate::cef_host::apply_secure_dns_live(active);
         });
     }
     {

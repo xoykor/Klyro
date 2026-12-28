@@ -1,4 +1,7 @@
-use crate::config::KlyroConfig;
+use crate::config::{DEFAULT_DOH_TEMPLATES, KlyroConfig};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -128,6 +131,11 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         switches.push(("enable-quic".into(), None));
     }
 
+    if cfg.secure_dns_enabled {
+        enabled_features.push("AsyncDns");
+        enabled_features.push("DnsOverHttps");
+    }
+
     if cfg.force_dark_web {
         enabled_features.push("WebContentsForceDark");
         switches.push(("force-dark-mode".into(), None));
@@ -152,6 +160,59 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
     switches
 }
 
+/// Pré-configura `async_dns` e `dns_over_https` (Cloudflare `1.1.1.1` primário + Google `8.8.8.8` fallback)
+/// no arquivo `Local State` do CEF antes de inicializar o `NetworkService`.
+pub fn sync_cef_local_state_dns(cef_cache_dir: &Path, secure_dns_enabled: bool) {
+    if fs::create_dir_all(cef_cache_dir).is_err() {
+        return;
+    }
+    let local_state_path = cef_cache_dir.join("Local State");
+    let mut root: serde_json::Value = fs::read_to_string(&local_state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let Some(obj) = root.as_object_mut() else {
+        return;
+    };
+
+    obj.insert(
+        "async_dns".to_string(),
+        serde_json::json!({ "enabled": true }),
+    );
+    if secure_dns_enabled {
+        obj.insert(
+            "dns_over_https".to_string(),
+            serde_json::json!({
+                "mode": "secure",
+                "templates": DEFAULT_DOH_TEMPLATES,
+            }),
+        );
+    } else {
+        obj.insert(
+            "dns_over_https".to_string(),
+            serde_json::json!({
+                "mode": "off",
+                "templates": "",
+            }),
+        );
+    }
+
+    let Ok(serialized) = serde_json::to_vec(&root) else {
+        return;
+    };
+    if let Ok(mut tmp) = tempfile::Builder::new()
+        .prefix(".LocalState.")
+        .suffix(".tmp")
+        .tempfile_in(cef_cache_dir)
+    {
+        if tmp.write_all(&serialized).is_ok() && tmp.as_file().sync_all().is_ok() {
+            let _ = tmp.persist(&local_state_path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +231,30 @@ mod tests {
         assert_eq!(format_scale_factor(1.5), "1.5");
         assert_eq!(format_scale_factor(1.0), "1");
         assert_eq!(format_scale_factor(2.0), "2");
+    }
+
+    #[test]
+    fn syncs_cloudflare_primary_and_google_fallback_dns_into_local_state() {
+        let dir = std::env::temp_dir().join("klyro_dns_local_state_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Local State"), r#"{"os_crypt":{"prev":true}}"#).unwrap();
+
+        sync_cef_local_state_dns(&dir, true);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("Local State")).unwrap()).unwrap();
+        assert_eq!(parsed["os_crypt"]["prev"], true);
+        assert_eq!(parsed["async_dns"]["enabled"], true);
+        assert_eq!(parsed["dns_over_https"]["mode"], "secure");
+        assert_eq!(
+            parsed["dns_over_https"]["templates"],
+            "https://1.1.1.1/dns-query{?dns} https://8.8.8.8/dns-query{?dns}"
+        );
+
+        sync_cef_local_state_dns(&dir, false);
+        let parsed_off: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("Local State")).unwrap()).unwrap();
+        assert_eq!(parsed_off["dns_over_https"]["mode"], "off");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

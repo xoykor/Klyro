@@ -25,8 +25,8 @@ pub use bitwarden::{
     bitwarden_unlock_with_password, filter_query_for_url, import_bitwarden_into_local_vault,
     import_entries_into_bitwarden,
 };
-pub use cef_flags::{build_cef_switches, detect_system_scale_factor};
-pub use config::{KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};
+pub use cef_flags::{build_cef_switches, detect_system_scale_factor, sync_cef_local_state_dns};
+pub use config::{DEFAULT_DOH_TEMPLATES, KlyroConfig, KlyroPaths, SearchEngine, ThemeMode};
 pub use dead_keys::{
     DeadKey, compose_dead_key, is_windows_modifier_vk, is_x11_modifier_keysym, x11_keysym_to_char,
 };

@@ -317,9 +317,79 @@ mod backend {
         out
     }
 
+    pub fn apply_dns_preferences_on_ui_thread(secure_dns_enabled: bool) {
+        let Some(pref_mgr) = preference_manager_get_global() else {
+            return;
+        };
+
+        if let Some(mut v_async) = value_create() {
+            v_async.set_bool(1);
+            let k = CefString::from("async_dns.enabled");
+            let mut err = CefString::default();
+            pref_mgr.set_preference(Some(&k), Some(&mut v_async), Some(&mut err));
+        }
+
+        let (mode_str, templates_str) = if secure_dns_enabled {
+            ("secure", klyro_core::DEFAULT_DOH_TEMPLATES)
+        } else {
+            ("off", "")
+        };
+
+        // Define `templates` antes de `mode = "secure"` para que o `StubResolverConfigReader`
+        // já receba 1.1.1.1 (primário) + 8.8.8.8 (fallback) imediatamente.
+        if let Some(mut v_tpl) = value_create() {
+            let tpl = CefString::from(templates_str);
+            v_tpl.set_string(Some(&tpl));
+            let k = CefString::from("dns_over_https.templates");
+            let mut err = CefString::default();
+            if pref_mgr.set_preference(Some(&k), Some(&mut v_tpl), Some(&mut err)) == 0 {
+                tracing::warn!("Falha ao definir dns_over_https.templates: {err}");
+            }
+        }
+
+        if let Some(mut v_mode) = value_create() {
+            let mode = CefString::from(mode_str);
+            v_mode.set_string(Some(&mode));
+            let k = CefString::from("dns_over_https.mode");
+            let mut err = CefString::default();
+            if pref_mgr.set_preference(Some(&k), Some(&mut v_mode), Some(&mut err)) == 0 {
+                tracing::warn!("Falha ao definir dns_over_https.mode: {err}");
+            } else {
+                tracing::info!(
+                    "DNS CEF configurado: mode={mode_str} templates=\"{templates_str}\""
+                );
+            }
+        }
+    }
+
+    wrap_task! {
+        pub struct ApplyDnsTask {
+            enabled: bool,
+        }
+
+        impl Task {
+            fn execute(&self) {
+                apply_dns_preferences_on_ui_thread(self.enabled);
+            }
+        }
+    }
+
+    wrap_browser_process_handler! {
+        pub struct KlyroBrowserProcess {
+            secure_dns_enabled: bool,
+        }
+
+        impl BrowserProcessHandler {
+            fn on_context_initialized(&self) {
+                apply_dns_preferences_on_ui_thread(self.secure_dns_enabled);
+            }
+        }
+    }
+
     wrap_app! {
         pub struct KlyroCefApp {
             switches: Arc<Vec<(String, Option<String>)>>,
+            secure_dns_enabled: bool,
         }
 
         impl App {
@@ -339,6 +409,10 @@ mod backend {
                         None => cmd.append_switch(Some(&k)),
                     }
                 }
+            }
+
+            fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+                Some(KlyroBrowserProcess::new(self.secure_dns_enabled))
             }
         }
     }
@@ -380,7 +454,7 @@ mod backend {
         let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
         let switches = Arc::new(build_cef_switches(config));
         let args = Args::new();
-        let mut app = KlyroCefApp::new(switches);
+        let mut app = KlyroCefApp::new(switches, config.secure_dns_enabled);
         let code = execute_process(Some(args.as_main_args()), Some(&mut app), std::ptr::null_mut());
         if code >= 0 {
             return Ok(Some(code));
@@ -390,9 +464,10 @@ mod backend {
 
     /// Inicializa o processo principal do CEF (Chromium).
     pub fn initialize_cef(config: &KlyroConfig, paths: &KlyroPaths) -> Result<CefRuntime, String> {
+        klyro_core::sync_cef_local_state_dns(&paths.cef_cache_dir, config.secure_dns_enabled);
         let switches = Arc::new(build_cef_switches(config));
         let args = Args::new();
-        let mut app = KlyroCefApp::new(switches);
+        let mut app = KlyroCefApp::new(switches, config.secure_dns_enabled);
 
         let runtime_dir = resolve_cef_runtime_dir();
         let locales_dir = runtime_dir.join("locales");
@@ -3315,5 +3390,19 @@ if(uEl&&user){{setVal(uEl,user);}}
         }
         #[cfg(not(feature = "cef-backend"))]
         self.active_handles.clear();
+    }
+}
+
+/// Atualiza em tempo real o DNS-over-HTTPS (Cloudflare `1.1.1.1` primário + Google `8.8.8.8` fallback)
+/// na thread `TID_UI` do CEF sem exigir reinicialização do navegador.
+pub fn apply_secure_dns_live(enabled: bool) {
+    #[cfg(feature = "cef-backend")]
+    {
+        let mut task = backend::ApplyDnsTask::new(enabled);
+        let _ = cef::post_task(cef::ThreadId::UI, Some(&mut task));
+    }
+    #[cfg(not(feature = "cef-backend"))]
+    {
+        let _ = enabled;
     }
 }
