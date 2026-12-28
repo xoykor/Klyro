@@ -1519,28 +1519,517 @@ pub fn build_history_content(
     (hist_box.upcast(), refresh)
 }
 
-/// Constrói o conteúdo da sub-aba **Downloads**.
-pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>) {
-    let dl_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+fn icon_for_download_path(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "svg" | "bmp" | "ico" => {
+            "image-x-generic-symbolic"
+        }
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" => "video-x-generic-symbolic",
+        "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" => "audio-x-generic-symbolic",
+        "pdf" | "doc" | "docx" | "odt" | "rtf" | "txt" | "md" | "csv" | "xls" | "xlsx" | "ods"
+        | "ppt" | "pptx" => "x-office-document-symbolic",
+        "zip" | "tar" | "gz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "deb" | "rpm" | "crx"
+        | "xpi" | "torrent" | "iso" => "package-x-generic-symbolic",
+        "sh" | "bash" | "zsh" | "run" | "appimage" | "bin" | "exe" | "msi" => {
+            "application-x-executable-symbolic"
+        }
+        _ => "folder-download-symbolic",
+    }
+}
+
+fn format_download_timestamp(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%d/%m %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+pub fn reveal_in_file_manager(file_path: &std::path::Path) {
+    let parent_dir = file_path
+        .parent()
+        .filter(|p| p.exists())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        });
+    if file_path.exists() {
+        let file_uri = gtk::gio::File::for_path(file_path).uri().to_string();
+        std::thread::spawn(move || {
+            let status = std::process::Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--dest=org.freedesktop.FileManager1",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{file_uri}"),
+                    "string:",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let shown = status.map(|s| s.success()).unwrap_or(false);
+            if !shown {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(&parent_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        });
+    } else {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&parent_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+pub fn open_downloaded_file(
+    file_path: &std::path::Path,
+    open_in_tab: Option<&Rc<dyn Fn(String)>>,
+) {
+    let is_pdf = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if is_pdf && let Some(cb) = open_in_tab {
+        let uri = gtk::gio::File::for_path(file_path).uri().to_string();
+        cb(uri);
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open")
+        .arg(file_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+pub struct DownloadPromptInfo {
+    pub url: String,
+    pub suggested_name: String,
+    pub default_dir: std::path::PathBuf,
+    pub mime_type: String,
+    pub total_bytes: i64,
+    pub is_dangerous: bool,
+}
+
+pub struct DownloadDecision {
+    pub target_path: String,
+    pub open_pdf_in_tab: bool,
+}
+
+/// Janela nativa para confirmar se o usuário deseja baixar o arquivo e escolher nome/pasta.
+pub fn show_download_confirm_dialog(
+    parent: &adw::ApplicationWindow,
+    state: SharedState,
+    info: DownloadPromptInfo,
+    on_ask_setting_changed: Rc<dyn Fn(bool)>,
+    on_decide: Rc<dyn Fn(Option<DownloadDecision>)>,
+) {
+    let win = make_dialog_window(parent, "Confirmar download", 500, 340);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&adw::HeaderBar::new());
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_top(14);
+    body.set_margin_bottom(14);
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+
+    // Cabeçalho com ícone, origem, tipo e tamanho.
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let icon = gtk::Image::from_icon_name(icon_for_download_path(&info.suggested_name));
+    icon.set_pixel_size(32);
+    icon.set_valign(gtk::Align::Center);
+    head.append(&icon);
+
+    let head_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    head_text.set_hexpand(true);
+    let title_lbl = gtk::Label::builder()
+        .label("Deseja baixar este arquivo?")
+        .xalign(0.0)
+        .css_classes(["title-4"])
+        .build();
+    let origin = klyro_core::extract_host(&info.url).unwrap_or_else(|| info.url.clone());
+    let size_txt = if info.total_bytes > 0 {
+        format_bytes(info.total_bytes as u64)
+    } else {
+        "Tamanho desconhecido".to_string()
+    };
+    let meta = if !info.mime_type.trim().is_empty() {
+        format!("{origin} • {} • {size_txt}", info.mime_type.trim())
+    } else {
+        format!("{origin} • {size_txt}")
+    };
+    let meta_lbl = gtk::Label::builder()
+        .label(&meta)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .tooltip_text(&info.url)
+        .css_classes(["dim-label"])
+        .build();
+    head_text.append(&title_lbl);
+    head_text.append(&meta_lbl);
+    head.append(&head_text);
+    body.append(&head);
+
+    if info.is_dangerous {
+        let warn = gtk::Label::builder()
+            .label("Atenção: este arquivo é executável ou script. Só baixe se confiar totalmente na origem.")
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["error"])
+            .build();
+        body.append(&warn);
+    }
+
+    // Nome do arquivo.
+    let name_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    name_box.append(
+        &gtk::Label::builder()
+            .label("Nome do arquivo")
+            .xalign(0.0)
+            .css_classes(["caption-heading"])
+            .build(),
+    );
+    let name_entry = gtk::Entry::builder()
+        .text(&info.suggested_name)
+        .hexpand(true)
+        .build();
+    name_box.append(&name_entry);
+    body.append(&name_box);
+
+    // Pasta de destino + Salvar como…
+    let chosen_dir = Rc::new(std::cell::RefCell::new(info.default_dir.clone()));
+    let exact_override: Rc<std::cell::RefCell<Option<std::path::PathBuf>>> =
+        Rc::new(std::cell::RefCell::new(None));
+    let updating_from_dialog = Rc::new(Cell::new(false));
+
+    let dir_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    dir_box.append(
+        &gtk::Label::builder()
+            .label("Salvar em")
+            .xalign(0.0)
+            .css_classes(["caption-heading"])
+            .build(),
+    );
+    let dir_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let dir_entry = gtk::Entry::builder()
+        .text(info.default_dir.display().to_string())
+        .editable(false)
+        .can_focus(false)
+        .hexpand(true)
+        .build();
+    let pick_folder_btn = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .label("Pasta…")
+        .tooltip_text("Escolher pasta de destino")
+        .build();
+    let save_as_btn = gtk::Button::builder()
+        .icon_name("document-save-as-symbolic")
+        .tooltip_text("Salvar como… (escolher pasta e nome)")
+        .build();
+    dir_row.append(&dir_entry);
+    dir_row.append(&pick_folder_btn);
+    dir_row.append(&save_as_btn);
+    dir_box.append(&dir_row);
+    body.append(&dir_box);
+
+    {
+        let exact_c = exact_override.clone();
+        let upd_c = updating_from_dialog.clone();
+        name_entry.connect_changed(move |_| {
+            if !upd_c.get() {
+                *exact_c.borrow_mut() = None;
+            }
+        });
+    }
+
+    {
+        let win_p = win.clone();
+        let chosen_c = chosen_dir.clone();
+        let exact_c = exact_override.clone();
+        let dir_e = dir_entry.clone();
+        pick_folder_btn.connect_clicked(move |_| {
+            let dlg = gtk::FileDialog::builder()
+                .title("Escolher pasta de destino")
+                .modal(true)
+                .initial_folder(&gtk::gio::File::for_path(&*chosen_c.borrow()))
+                .build();
+            let chosen_cb = chosen_c.clone();
+            let exact_cb = exact_c.clone();
+            let dir_cb = dir_e.clone();
+            dlg.select_folder(Some(&win_p), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res
+                    && let Some(path) = folder.path()
+                {
+                    dir_cb.set_text(&path.display().to_string());
+                    *chosen_cb.borrow_mut() = path;
+                    *exact_cb.borrow_mut() = None;
+                }
+            });
+        });
+    }
+
+    {
+        let win_p = win.clone();
+        let chosen_c = chosen_dir.clone();
+        let exact_c = exact_override.clone();
+        let dir_e = dir_entry.clone();
+        let name_e = name_entry.clone();
+        let upd_c = updating_from_dialog.clone();
+        save_as_btn.connect_clicked(move |_| {
+            let cur_name = name_e.text().to_string();
+            let dlg = gtk::FileDialog::builder()
+                .title("Salvar arquivo como")
+                .modal(true)
+                .initial_folder(&gtk::gio::File::for_path(&*chosen_c.borrow()))
+                .initial_name(if cur_name.trim().is_empty() {
+                    "download"
+                } else {
+                    cur_name.trim()
+                })
+                .build();
+            let chosen_cb = chosen_c.clone();
+            let exact_cb = exact_c.clone();
+            let dir_cb = dir_e.clone();
+            let name_cb = name_e.clone();
+            let upd_cb = upd_c.clone();
+            dlg.save(Some(&win_p), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    if let Some(parent) = path.parent() {
+                        dir_cb.set_text(&parent.display().to_string());
+                        *chosen_cb.borrow_mut() = parent.to_path_buf();
+                    }
+                    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                        upd_cb.set(true);
+                        name_cb.set_text(fname);
+                        upd_cb.set(false);
+                    }
+                    *exact_cb.borrow_mut() = Some(path);
+                }
+            });
+        });
+    }
+
+    // Opções.
+    let is_pdf = info.mime_type.eq_ignore_ascii_case("application/pdf")
+        || info.suggested_name.to_ascii_lowercase().ends_with(".pdf");
+    let open_pdf_check = if is_pdf {
+        let cb = gtk::CheckButton::builder()
+            .label("Abrir PDF em nova aba ao concluir")
+            .active(true)
+            .build();
+        body.append(&cb);
+        Some(cb)
+    } else {
+        None
+    };
+
+    let ask_check = gtk::CheckButton::builder()
+        .label("Sempre perguntar antes de baixar")
+        .active(state.borrow().config.ask_before_download)
+        .build();
+    body.append(&ask_check);
+    {
+        let st_c = state.clone();
+        let on_ask = on_ask_setting_changed.clone();
+        ask_check.connect_toggled(move |cb| {
+            let active = cb.is_active();
+            {
+                let mut st = st_c.borrow_mut();
+                st.config.ask_before_download = active;
+                st.persist_config();
+            }
+            on_ask(active);
+        });
+    }
+
+    // Botões de ação.
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    actions.set_margin_top(6);
+    let cancel_btn = gtk::Button::with_label("Cancelar");
+    let download_btn = gtk::Button::with_label("Baixar");
+    download_btn.add_css_class("suggested-action");
+    actions.append(&cancel_btn);
+    actions.append(&download_btn);
+    body.append(&actions);
+
+    root.append(&body);
+    win.set_content(Some(&root));
+
+    let decided = Rc::new(Cell::new(false));
+    let confirm_fn: Rc<dyn Fn()> = {
+        let decided = decided.clone();
+        let on_decide = on_decide.clone();
+        let exact_c = exact_override.clone();
+        let chosen_c = chosen_dir.clone();
+        let name_e = name_entry.clone();
+        let pdf_cb = open_pdf_check.clone();
+        let w = win.clone();
+        Rc::new(move || {
+            if decided.replace(true) {
+                return;
+            }
+            let target_path = if let Some(exact) = exact_c.borrow().clone() {
+                if let Some(parent) = exact.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                exact.display().to_string()
+            } else {
+                let dir = chosen_c.borrow().clone();
+                let _ = std::fs::create_dir_all(&dir);
+                let typed = name_e.text().to_string();
+                let (_, full) = crate::cef_host::sanitize_download_path(&dir, &typed);
+                full.display().to_string()
+            };
+            let open_pdf_in_tab = pdf_cb.as_ref().is_some_and(|c| c.is_active());
+            on_decide(Some(DownloadDecision {
+                target_path,
+                open_pdf_in_tab,
+            }));
+            w.close();
+        })
+    };
+
+    {
+        let f = confirm_fn.clone();
+        download_btn.connect_clicked(move |_| f());
+    }
+    {
+        let f = confirm_fn;
+        name_entry.connect_activate(move |_| f());
+    }
+    {
+        let decided = decided.clone();
+        let on_decide = on_decide.clone();
+        let w = win.clone();
+        cancel_btn.connect_clicked(move |_| {
+            if !decided.replace(true) {
+                on_decide(None);
+            }
+            w.close();
+        });
+    }
+    {
+        let decided = decided.clone();
+        let on_decide = on_decide.clone();
+        win.connect_close_request(move |_| {
+            if !decided.replace(true) {
+                on_decide(None);
+            }
+            gtk::glib::Propagation::Proceed
+        });
+    }
+    let key_ctrl = gtk::EventControllerKey::new();
+    {
+        let decided = decided;
+        let on_decide = on_decide;
+        let w = win.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                if !decided.replace(true) {
+                    on_decide(None);
+                }
+                w.close();
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::glib::Propagation::Proceed
+        });
+    }
+    win.add_controller(key_ctrl);
+
+    win.present();
+    download_btn.grab_focus();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadFilter {
+    All,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+/// Constrói o conteúdo da sub-aba **Downloads** com busca, filtros, barra de progresso,
+/// botões **Abrir**, **Ver na pasta**, **Cancelar**, **Baixar novamente**, **Copiar link** e **Remover**.
+pub fn build_downloads_content(
+    state: SharedState,
+    open_url: Option<Rc<dyn Fn(String)>>,
+    cancel_download: Option<Rc<dyn Fn(i64)>>,
+    retry_download: Option<Rc<dyn Fn(String)>>,
+) -> (gtk::Widget, Rc<dyn Fn()>) {
+    let dl_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
     dl_box.set_margin_top(12);
     dl_box.set_margin_bottom(12);
     dl_box.set_margin_start(14);
     dl_box.set_margin_end(14);
 
+    // Linha superior: busca + abrir pasta + limpar histórico.
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let info = gtk::Label::builder()
-        .label("Arquivos baixados na pasta Downloads")
-        .xalign(0.0)
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Buscar nos downloads por nome ou site...")
         .hexpand(true)
-        .css_classes(["dim-label"])
+        .build();
+    let open_dir_btn = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .label("Pasta Downloads")
+        .tooltip_text("Abrir pasta padrão de downloads")
         .build();
     let clear_btn = gtk::Button::with_label("Limpar histórico");
     clear_btn.set_tooltip_text(Some(
         "Remover da lista todos os downloads concluídos, cancelados ou com falha",
     ));
-    top.append(&info);
+    top.append(&search_entry);
+    top.append(&open_dir_btn);
     top.append(&clear_btn);
     dl_box.append(&top);
+
+    // Linha de filtros + contador.
+    let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let chip_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    chip_box.add_css_class("linked");
+    let f_all = gtk::ToggleButton::with_label("Todos");
+    f_all.set_active(true);
+    let f_prog = gtk::ToggleButton::with_label("Em andamento");
+    f_prog.set_group(Some(&f_all));
+    let f_done = gtk::ToggleButton::with_label("Concluídos");
+    f_done.set_group(Some(&f_all));
+    let f_fail = gtk::ToggleButton::with_label("Falhas");
+    f_fail.set_group(Some(&f_all));
+    chip_box.append(&f_all);
+    chip_box.append(&f_prog);
+    chip_box.append(&f_done);
+    chip_box.append(&f_fail);
+
+    let count_lbl = gtk::Label::builder()
+        .label("")
+        .xalign(1.0)
+        .hexpand(true)
+        .css_classes(["dim-label"])
+        .build();
+    filter_row.append(&chip_box);
+    filter_row.append(&count_lbl);
+    dl_box.append(&filter_row);
 
     let scroll = gtk::ScrolledWindow::builder().vexpand(true).build();
     let list = gtk::ListBox::new();
@@ -1549,27 +2038,82 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
     scroll.set_child(Some(&list));
     dl_box.append(&scroll);
 
+    let active_filter = Rc::new(Cell::new(DownloadFilter::All));
     let fill_slot: Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>> =
         Rc::new(std::cell::RefCell::new(None));
     let fill: Rc<dyn Fn()> = {
         let state = state.clone();
         let list = list.clone();
         let fill_slot = fill_slot.clone();
+        let search_entry = search_entry.clone();
+        let active_filter = active_filter.clone();
+        let count_lbl = count_lbl.clone();
+        let open_url = open_url.clone();
+        let cancel_download = cancel_download.clone();
+        let retry_download = retry_download.clone();
         Rc::new(move || {
             while let Some(c) = list.first_child() {
                 list.remove(&c);
             }
-            let items = state.borrow().storage.list_downloads(100).unwrap_or_default();
+            let query = search_entry.text().trim().to_ascii_lowercase();
+            let flt = active_filter.get();
+            let all_items = state.borrow().storage.list_downloads(200).unwrap_or_default();
+            let items: Vec<_> = all_items
+                .into_iter()
+                .filter(|item| {
+                    let status_ok = match flt {
+                        DownloadFilter::All => true,
+                        DownloadFilter::InProgress => {
+                            item.status == klyro_core::DownloadStatus::InProgress
+                        }
+                        DownloadFilter::Completed => {
+                            item.status == klyro_core::DownloadStatus::Completed
+                        }
+                        DownloadFilter::Failed => matches!(
+                            item.status,
+                            klyro_core::DownloadStatus::Failed
+                                | klyro_core::DownloadStatus::Cancelled
+                        ),
+                    };
+                    if !status_ok {
+                        return false;
+                    }
+                    if query.is_empty() {
+                        return true;
+                    }
+                    item.file_path.to_ascii_lowercase().contains(&query)
+                        || item.url.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+
+            count_lbl.set_text(&match items.len() {
+                0 => "0 itens".to_string(),
+                1 => "1 item".to_string(),
+                n => format!("{n} itens"),
+            });
+
             if items.is_empty() {
+                let (empty_title, empty_sub) = if query.is_empty() && flt == DownloadFilter::All {
+                    (
+                        "Nenhum download ainda",
+                        "Os arquivos baixados aparecerão aqui com opções para abrir ou ver na pasta.",
+                    )
+                } else {
+                    (
+                        "Nenhum download encontrado",
+                        "Tente limpar a busca ou mudar o filtro acima.",
+                    )
+                };
                 list.append(
                     &adw::ActionRow::builder()
-                        .title("Nenhum download ainda")
-                        .subtitle("Os arquivos serão salvos na sua pasta Downloads.")
+                        .title(empty_title)
+                        .subtitle(empty_sub)
                         .use_markup(false)
                         .build(),
                 );
                 return;
             }
+
             for item in items {
                 let path = std::path::Path::new(&item.file_path);
                 let title = path
@@ -1577,58 +2121,151 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
                     .and_then(|n| n.to_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&item.file_path);
+                let host =
+                    klyro_core::extract_host(&item.url).unwrap_or_else(|| item.url.clone());
+                let when = format_download_timestamp(item.started_at);
+                let exists = path.exists();
                 let subtitle = match item.status {
                     klyro_core::DownloadStatus::InProgress => {
                         if item.total_bytes > 0 {
+                            let pct = (item.received_bytes.max(0) as f64
+                                / item.total_bytes as f64
+                                * 100.0)
+                                .clamp(0.0, 100.0)
+                                .round() as u32;
                             format!(
-                                "Baixando ({} / {}) — {}",
+                                "Baixando • {} / {} ({pct}%) • {host}",
                                 format_bytes(item.received_bytes.max(0) as u64),
                                 format_bytes(item.total_bytes.max(0) as u64),
-                                item.url
+                            )
+                        } else if item.received_bytes > 0 {
+                            format!(
+                                "Baixando • {} recebidos • {host}",
+                                format_bytes(item.received_bytes.max(0) as u64),
                             )
                         } else {
-                            format!("Baixando — {}", item.url)
+                            format!("Baixando • {host}")
                         }
                     }
                     klyro_core::DownloadStatus::Completed => {
-                        if item.received_bytes > 0 {
-                            format!(
-                                "Concluído ({}) — {}",
-                                format_bytes(item.received_bytes.max(0) as u64),
-                                item.url
-                            )
+                        if exists {
+                            let size = if item.received_bytes > 0 {
+                                item.received_bytes
+                            } else {
+                                std::fs::metadata(path)
+                                    .map(|m| m.len() as i64)
+                                    .unwrap_or(0)
+                            };
+                            if size > 0 {
+                                format!(
+                                    "Concluído • {} • {host} • {when}",
+                                    format_bytes(size as u64)
+                                )
+                            } else {
+                                format!("Concluído • {host} • {when}")
+                            }
                         } else {
-                            format!("Concluído — {}", item.url)
+                            format!("Arquivo movido ou excluído • {host} • {when}")
                         }
                     }
-                    klyro_core::DownloadStatus::Failed => format!("Falhou — {}", item.url),
-                    klyro_core::DownloadStatus::Cancelled => format!("Cancelado — {}", item.url),
+                    klyro_core::DownloadStatus::Failed => format!("Falhou • {host} • {when}"),
+                    klyro_core::DownloadStatus::Cancelled => {
+                        format!("Cancelado • {host} • {when}")
+                    }
                 };
+
                 let row = adw::ActionRow::builder()
                     .title(title)
                     .subtitle(&subtitle)
                     .use_markup(false)
                     .build();
-                row.set_tooltip_text(Some(&item.file_path));
+                row.set_tooltip_text(Some(&format!("{}\n{}", item.file_path, item.url)));
+                let icon = gtk::Image::from_icon_name(icon_for_download_path(&item.file_path));
+                icon.set_valign(gtk::Align::Center);
+                row.add_prefix(&icon);
 
-                if item.status == klyro_core::DownloadStatus::Completed && path.exists() {
-                    let open_btn = gtk::Button::from_icon_name("folder-open-symbolic");
-                    open_btn.add_css_class("flat");
-                    open_btn.set_valign(gtk::Align::Center);
-                    open_btn.set_tooltip_text(Some("Mostrar na pasta Downloads"));
-                    let parent_dir = path
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| state.borrow().config.resolved_download_dir());
-                    open_btn.connect_clicked(move |_| {
-                        let _ = std::process::Command::new("xdg-open")
-                            .arg(&parent_dir)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
+                if item.status == klyro_core::DownloadStatus::InProgress {
+                    let bar = gtk::ProgressBar::new();
+                    bar.set_valign(gtk::Align::Center);
+                    bar.set_width_request(110);
+                    if item.total_bytes > 0 {
+                        let frac = (item.received_bytes.max(0) as f64 / item.total_bytes as f64)
+                            .clamp(0.0, 1.0);
+                        bar.set_fraction(frac);
+                    } else {
+                        bar.set_pulse_step(0.25);
+                        bar.pulse();
+                    }
+                    row.add_suffix(&bar);
+
+                    if let Some(cancel_cb) = &cancel_download {
+                        let cancel_btn = gtk::Button::from_icon_name("process-stop-symbolic");
+                        cancel_btn.add_css_class("flat");
+                        cancel_btn.set_valign(gtk::Align::Center);
+                        cancel_btn.set_tooltip_text(Some("Cancelar download"));
+                        let cb = cancel_cb.clone();
+                        let slot_c = fill_slot.clone();
+                        let item_id = item.id;
+                        cancel_btn.connect_clicked(move |_| {
+                            cb(item_id);
+                            if let Some(f) = slot_c.borrow().as_ref() {
+                                f();
+                            }
+                        });
+                        row.add_suffix(&cancel_btn);
+                    }
+                }
+
+                if item.status == klyro_core::DownloadStatus::Completed && exists {
+                    let open_file_btn = gtk::Button::with_label("Abrir");
+                    open_file_btn.add_css_class("suggested-action");
+                    open_file_btn.set_valign(gtk::Align::Center);
+                    open_file_btn.set_tooltip_text(Some("Abrir arquivo"));
+                    let fp_open = item.file_path.clone();
+                    let open_url_c = open_url.clone();
+                    open_file_btn.connect_clicked(move |_| {
+                        open_downloaded_file(std::path::Path::new(&fp_open), open_url_c.as_ref());
                     });
-                    row.add_suffix(&open_btn);
+                    row.add_suffix(&open_file_btn);
+
+                    let reveal_btn = gtk::Button::from_icon_name("folder-open-symbolic");
+                    reveal_btn.add_css_class("flat");
+                    reveal_btn.set_valign(gtk::Align::Center);
+                    reveal_btn.set_tooltip_text(Some("Ver na pasta (destacar arquivo)"));
+                    let fp_rev = item.file_path.clone();
+                    reveal_btn.connect_clicked(move |_| {
+                        reveal_in_file_manager(std::path::Path::new(&fp_rev));
+                    });
+                    row.add_suffix(&reveal_btn);
+                }
+
+                if matches!(
+                    item.status,
+                    klyro_core::DownloadStatus::Failed | klyro_core::DownloadStatus::Cancelled
+                ) && (item.url.starts_with("http://") || item.url.starts_with("https://"))
+                    && let Some(retry_cb) = retry_download.clone().or_else(|| open_url.clone())
+                {
+                    let retry_btn = gtk::Button::from_icon_name("view-refresh-symbolic");
+                    retry_btn.add_css_class("flat");
+                    retry_btn.set_valign(gtk::Align::Center);
+                    retry_btn.set_tooltip_text(Some("Baixar novamente"));
+                    let url_r = item.url.clone();
+                    retry_btn.connect_clicked(move |_| {
+                        retry_cb(url_r.clone());
+                    });
+                    row.add_suffix(&retry_btn);
+                }
+
+                if !item.url.is_empty() {
+                    let copy_btn = gtk::Button::from_icon_name("edit-copy-symbolic");
+                    copy_btn.add_css_class("flat");
+                    copy_btn.set_valign(gtk::Align::Center);
+                    copy_btn.set_tooltip_text(Some("Copiar link de download"));
+                    let url_copy = item.url.clone();
+                    copy_btn.connect_clicked(move |btn| {
+                        btn.clipboard().set_text(&url_copy);
+                    });
+                    row.add_suffix(&copy_btn);
                 }
 
                 if item.status != klyro_core::DownloadStatus::InProgress {
@@ -1656,6 +2293,38 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
 
     fill();
     {
+        let fill_c = fill.clone();
+        search_entry.connect_search_changed(move |_| fill_c());
+    }
+    for (btn, mode) in [
+        (&f_all, DownloadFilter::All),
+        (&f_prog, DownloadFilter::InProgress),
+        (&f_done, DownloadFilter::Completed),
+        (&f_fail, DownloadFilter::Failed),
+    ] {
+        let flt_c = active_filter.clone();
+        let fill_c = fill.clone();
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                flt_c.set(mode);
+                fill_c();
+            }
+        });
+    }
+    {
+        let state_o = state.clone();
+        open_dir_btn.connect_clicked(move |_| {
+            let dir = state_o.borrow().config.resolved_download_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        });
+    }
+    {
         let state = state.clone();
         let fill_c = fill.clone();
         clear_btn.connect_clicked(move |_| {
@@ -1673,6 +2342,8 @@ pub fn build_settings_content(
     apply_theme: Rc<dyn Fn(ThemeMode)>,
     apply_block_shorts: Rc<dyn Fn(bool)>,
     refresh_visual_theme: Rc<dyn Fn()>,
+    apply_ask_download: Rc<dyn Fn(bool)>,
+    apply_download_dir: Rc<dyn Fn(std::path::PathBuf)>,
 ) -> gtk::Widget {
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
@@ -1862,6 +2533,24 @@ pub fn build_settings_content(
         SearchEngine::Brave => 3,
     });
     nav_group.add(&search_row);
+
+    let ask_dl_row = adw::SwitchRow::builder()
+        .title("Perguntar antes de baixar")
+        .subtitle("Abre janela para confirmar o download e escolher onde salvar")
+        .active(cfg.ask_before_download)
+        .build();
+    nav_group.add(&ask_dl_row);
+
+    let dl_dir_row = adw::ActionRow::builder()
+        .title("Pasta padrão de downloads")
+        .subtitle(cfg.resolved_download_dir().display().to_string())
+        .use_markup(false)
+        .build();
+    let change_dl_dir_btn = gtk::Button::with_label("Alterar…");
+    change_dl_dir_btn.set_valign(gtk::Align::Center);
+    dl_dir_row.add_suffix(&change_dl_dir_btn);
+    nav_group.add(&dl_dir_row);
+
     page.append(&nav_group);
 
     // ==================== 3. Privacidade & Adblock ====================
@@ -2274,6 +2963,49 @@ pub fn build_settings_content(
     }
     {
         let state = state.clone();
+        let apply_ask = apply_ask_download.clone();
+        ask_dl_row.connect_active_notify(move |r| {
+            let active = r.is_active();
+            {
+                let mut st = state.borrow_mut();
+                st.config.ask_before_download = active;
+                st.persist_config();
+            }
+            apply_ask(active);
+        });
+    }
+    {
+        let state = state.clone();
+        let dl_dir_row = dl_dir_row.clone();
+        let apply_dir = apply_download_dir.clone();
+        change_dl_dir_btn.connect_clicked(move |btn| {
+            let cur_dir = state.borrow().config.resolved_download_dir();
+            let dlg = gtk::FileDialog::builder()
+                .title("Selecionar pasta padrão de downloads")
+                .modal(true)
+                .initial_folder(&gtk::gio::File::for_path(&cur_dir))
+                .build();
+            let parent_win = btn.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+            let st_cb = state.clone();
+            let row_cb = dl_dir_row.clone();
+            let apply_cb = apply_dir.clone();
+            dlg.select_folder(parent_win.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res
+                    && let Some(path) = folder.path()
+                {
+                    row_cb.set_subtitle(&path.display().to_string());
+                    {
+                        let mut st = st_cb.borrow_mut();
+                        st.config.download_dir = Some(path.clone());
+                        st.persist_config();
+                    }
+                    apply_cb(path);
+                }
+            });
+        });
+    }
+    {
+        let state = state.clone();
         let adblock_row = adblock_row.clone();
         update_lists_btn.connect_clicked(move |btn| {
             btn.set_sensitive(false);
@@ -2406,6 +3138,10 @@ pub fn build_settings_tab_view(
     on_cache_cleared: Rc<dyn Fn()>,
     open_url: Rc<dyn Fn(String)>,
     on_subtab_changed: Rc<dyn Fn(&str)>,
+    apply_ask_download: Rc<dyn Fn(bool)>,
+    apply_download_dir: Rc<dyn Fn(std::path::PathBuf)>,
+    cancel_download: Rc<dyn Fn(i64)>,
+    retry_download: Rc<dyn Fn(String)>,
     ui_scale: f64,
 ) -> SettingsTabView {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -2422,11 +3158,18 @@ pub fn build_settings_tab_view(
         apply_theme,
         apply_block_shorts,
         refresh_visual_theme,
+        apply_ask_download,
+        apply_download_dir,
     );
     let (hist_w, refresh_hist) =
         build_history_content(state.clone(), open_url.clone(), None, Some(on_cache_cleared));
-    let (bm_w, refresh_bm) = build_bookmarks_content(state.clone(), open_url, None);
-    let (dl_w, refresh_dl) = build_downloads_content(state);
+    let (bm_w, refresh_bm) = build_bookmarks_content(state.clone(), open_url.clone(), None);
+    let (dl_w, refresh_dl) = build_downloads_content(
+        state,
+        Some(open_url),
+        Some(cancel_download),
+        Some(retry_download),
+    );
 
     let p_settings = stack.add_titled(&settings_w, Some("settings"), "Configurações");
     p_settings.set_icon_name(Some("configure-symbolic"));
@@ -2525,10 +3268,10 @@ pub fn show_library_dialog(
 /// Diálogo do gerenciador de downloads.
 #[allow(dead_code)]
 pub fn show_downloads_dialog(parent: &adw::ApplicationWindow, state: SharedState) {
-    let win = make_dialog_window(parent, "Downloads", 520, 420);
+    let win = make_dialog_window(parent, "Downloads", 600, 460);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     root.append(&adw::HeaderBar::new());
-    let (dl_w, _) = build_downloads_content(state);
+    let (dl_w, _) = build_downloads_content(state, None, None, None);
     root.append(&dl_w);
     win.set_content(Some(&root));
     win.present();
@@ -2551,6 +3294,8 @@ pub fn show_settings_dialog(
         apply_theme,
         apply_block_shorts,
         refresh_visual_theme,
+        Rc::new(|_| {}),
+        Rc::new(|_| {}),
     ));
     win.set_content(Some(&root));
     win.present();

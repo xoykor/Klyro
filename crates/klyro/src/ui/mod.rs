@@ -369,6 +369,8 @@ pub fn build_window(
         Rc::new(RefCell::new(HashMap::new()));
     let dl_progress_map: Rc<RefCell<HashMap<u32, (i64, i64)>>> =
         Rc::new(RefCell::new(HashMap::new()));
+    let pending_prompt_sizes: Rc<RefCell<HashMap<u32, (i64, i64)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
     let dl_done_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
 
     let root_overlay = gtk::Overlay::new();
@@ -700,9 +702,20 @@ pub fn build_window(
     let settings_tab_view = {
         let host_theme = cef_host.clone();
         let host_shorts = cef_host.clone();
+        let host_ask_dl = cef_host.clone();
+        let host_dl_dir = cef_host.clone();
+        let host_retry_dl = cef_host.clone();
         let nav_ref = navigate_active_ref.clone();
         let st_sub = state.clone();
         let st_theme = state.clone();
+        let st_cancel = state.clone();
+        let st_retry = state.clone();
+        let dl_ids_cancel = download_ids.clone();
+        let dl_prog_cancel = dl_progress_map.clone();
+        let hdr_dl_btn_cancel = header_downloads_btn.clone();
+        let hdr_dl_bar_cancel = header_dl_bar.clone();
+        let hdr_dl_badge_cancel = header_dl_badge.clone();
+        let side_dl_btn_cancel = downloads_btn.clone();
         let ro_theme = root_overlay.clone();
         let bgo_theme = bg_overlay.clone();
         let gen_theme = theme_anim_gen.clone();
@@ -752,6 +765,60 @@ pub fn build_window(
                 };
                 if changed && let Some(rb) = rb_ref.borrow().clone() {
                     rb();
+                }
+            }),
+            Rc::new(move |enabled| {
+                host_ask_dl.borrow().set_ask_before_download(enabled);
+            }),
+            Rc::new(move |dir| {
+                host_dl_dir.borrow().set_download_dir(dir);
+            }),
+            Rc::new(move |db_id| {
+                let found_key = dl_ids_cancel
+                    .borrow()
+                    .iter()
+                    .find(|(_, (id, _, _))| *id == db_id)
+                    .map(|(&k, _)| k);
+                if let Some(dl_key) = found_key {
+                    dl_ids_cancel.borrow_mut().remove(&dl_key);
+                    let (got, tot) = dl_prog_cancel
+                        .borrow_mut()
+                        .remove(&dl_key)
+                        .unwrap_or((0, 0));
+                    crate::cef_host::cancel_active_download_by_key(dl_key);
+                    let _ = st_cancel.borrow().storage.update_download(
+                        db_id,
+                        got,
+                        tot,
+                        klyro_core::DownloadStatus::Cancelled,
+                    );
+                    let active_count = dl_prog_cancel.borrow().len();
+                    header_dl_badge_update(&hdr_dl_badge_cancel, active_count);
+                    if active_count == 0 {
+                        hdr_dl_btn_cancel.remove_css_class("klyro-dl-active");
+                        hdr_dl_btn_cancel.remove_css_class("klyro-dl-start");
+                        side_dl_btn_cancel.remove_css_class("klyro-dl-active");
+                        hdr_dl_bar_cancel.set_visible(false);
+                        hdr_dl_btn_cancel.set_tooltip_text(Some("Downloads (Ctrl+J)"));
+                    }
+                } else {
+                    let _ = st_cancel.borrow().storage.update_download(
+                        db_id,
+                        0,
+                        0,
+                        klyro_core::DownloadStatus::Cancelled,
+                    );
+                }
+            }),
+            Rc::new(move |url| {
+                let active = st_retry.borrow().tabs.active_id();
+                if !host_retry_dl.borrow().start_download_url(active, &url) {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(&url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
                 }
             }),
             ui_scale,
@@ -3589,6 +3656,7 @@ pub fn build_window(
         let refresh = refresh_viewport_info.clone();
         let download_ids = download_ids.clone();
         let dl_prog_map = dl_progress_map.clone();
+        let pending_prompt_sizes = pending_prompt_sizes.clone();
         let dl_done_gen = dl_done_gen.clone();
         let hdr_dl_btn = header_downloads_btn.clone();
         let hdr_dl_bar = header_dl_bar.clone();
@@ -3795,6 +3863,104 @@ pub fn build_window(
                             display.clipboard().set_text(&text);
                         }
                     }
+                    BrowserEvent::DownloadPromptRequested {
+                        download_key,
+                        url,
+                        suggested_name,
+                        default_dir,
+                        mime_type,
+                        total_bytes,
+                        is_dangerous,
+                    } => {
+                        let xid = extract_xid(&viewport);
+                        cef_host.borrow().release_focus_to_gtk(xid);
+
+                        let default_dir_buf = if default_dir.trim().is_empty() {
+                            state.borrow().config.resolved_download_dir()
+                        } else {
+                            std::path::PathBuf::from(&default_dir)
+                        };
+                        let st_dlg = state.clone();
+                        let host_ask = cef_host.clone();
+                        let st_reg = state.clone();
+                        let dl_ids_reg = download_ids.clone();
+                        let dl_prog_reg = dl_prog_map.clone();
+                        let pend_sizes_reg = pending_prompt_sizes.clone();
+                        let hdr_btn_reg = hdr_dl_btn.clone();
+                        let hdr_bar_reg = hdr_dl_bar.clone();
+                        let hdr_badge_reg = hdr_dl_badge.clone();
+                        let side_btn_reg = side_dl_btn.clone();
+                        let shut_reg = shut_pump.clone();
+                        let ref_dl_reg = refresh_dl.clone();
+                        let url_reg = url.clone();
+                        dialogs::show_download_confirm_dialog(
+                            &win_w,
+                            st_dlg,
+                            dialogs::DownloadPromptInfo {
+                                url,
+                                suggested_name,
+                                default_dir: default_dir_buf,
+                                mime_type,
+                                total_bytes,
+                                is_dangerous,
+                            },
+                            Rc::new(move |enabled| {
+                                host_ask.borrow().set_ask_before_download(enabled);
+                            }),
+                            Rc::new(move |decision| match decision {
+                                Some(dec) => {
+                                    let cached =
+                                        pend_sizes_reg.borrow_mut().remove(&download_key);
+                                    let (got_init, tot_init) = cached
+                                        .map(|(g, t)| (g.max(0), t.max(total_bytes)))
+                                        .unwrap_or((0, total_bytes));
+                                    if crate::cef_host::confirm_pending_download(
+                                        download_key,
+                                        &dec.target_path,
+                                    ) && let Ok(db_id) = st_reg
+                                        .borrow()
+                                        .storage
+                                        .add_download(&url_reg, &dec.target_path, tot_init)
+                                    {
+                                        dl_ids_reg.borrow_mut().insert(
+                                            download_key,
+                                            (db_id, dec.target_path, dec.open_pdf_in_tab),
+                                        );
+                                        dl_prog_reg
+                                            .borrow_mut()
+                                            .insert(download_key, (got_init, tot_init.max(0)));
+                                        let active_count = dl_prog_reg.borrow().len();
+                                        hdr_btn_reg.remove_css_class("klyro-dl-done");
+                                        hdr_btn_reg.add_css_class("klyro-dl-active");
+                                        hdr_btn_reg.add_css_class("klyro-dl-start");
+                                        side_btn_reg.remove_css_class("klyro-dl-done");
+                                        side_btn_reg.add_css_class("klyro-dl-active");
+                                        header_dl_badge_update(&hdr_badge_reg, active_count);
+                                        hdr_bar_reg.set_visible(true);
+                                        hdr_bar_reg.pulse();
+                                        hdr_btn_reg.set_tooltip_text(Some(&format!(
+                                            "Baixando {active_count} arquivo(s)… (Ctrl+J)"
+                                        )));
+                                        let hdr_pop = hdr_btn_reg.clone();
+                                        let shut_pop = shut_reg.clone();
+                                        gtk::glib::timeout_add_local_once(
+                                            Duration::from_millis(900),
+                                            move || {
+                                                if !shut_pop.get() {
+                                                    hdr_pop.remove_css_class("klyro-dl-start");
+                                                }
+                                            },
+                                        );
+                                        ref_dl_reg();
+                                    }
+                                }
+                                None => {
+                                    pend_sizes_reg.borrow_mut().remove(&download_key);
+                                    crate::cef_host::cancel_pending_download(download_key);
+                                }
+                            }),
+                        );
+                    }
                     BrowserEvent::DownloadStarted {
                         download_key,
                         url,
@@ -3958,6 +4124,12 @@ pub fn build_window(
                                 }
                             }
                             refresh_dl();
+                        } else if cancelled || failed {
+                            pending_prompt_sizes.borrow_mut().remove(&download_key);
+                        } else {
+                            pending_prompt_sizes
+                                .borrow_mut()
+                                .insert(download_key, (received_bytes.max(0), total_bytes.max(0)));
                         }
                     }
                     BrowserEvent::CredentialsSubmitted {

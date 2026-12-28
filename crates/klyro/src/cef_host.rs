@@ -60,6 +60,15 @@ pub enum BrowserEvent {
     BlockedCountChanged { tab_id: TabId, count: u64 },
     NewTabRequested { url: String, incognito: bool, activate: bool },
     CopyToClipboard { text: String },
+    DownloadPromptRequested {
+        download_key: u32,
+        url: String,
+        suggested_name: String,
+        default_dir: String,
+        mime_type: String,
+        total_bytes: i64,
+        is_dangerous: bool,
+    },
     DownloadStarted { download_key: u32, url: String, suggested_name: String, file_path: String, mime_type: String, total_bytes: i64 },
     DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool, failed: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
@@ -104,6 +113,103 @@ impl Default for ViewportRect {
         }
     }
 }
+
+    pub fn is_dangerous_download_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let Some(ext) = std::path::Path::new(&lower)
+            .extension()
+            .and_then(|e| e.to_str())
+        else {
+            return false;
+        };
+        matches!(
+            ext,
+            "sh" | "bash"
+                | "zsh"
+                | "run"
+                | "appimage"
+                | "bin"
+                | "elf"
+                | "desktop"
+                | "py"
+                | "pl"
+                | "rb"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "exe"
+                | "msi"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "vbs"
+                | "jar"
+                | "scr"
+                | "pif"
+                | "hta"
+                | "com"
+                | "dll"
+                | "so"
+        )
+    }
+
+    pub fn sanitize_download_path(
+        download_dir: &std::path::Path,
+        suggested: &str,
+    ) -> (String, std::path::PathBuf) {
+        let raw_name = std::path::Path::new(suggested)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("download");
+        let clean: String = raw_name
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | '\0') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let clean = if clean.is_empty() || clean == "." || clean == ".." {
+            "download".to_string()
+        } else {
+            clean
+        };
+        let mut candidate = download_dir.join(&clean);
+        if !candidate.exists() {
+            return (clean, candidate);
+        }
+        let p = std::path::Path::new(&clean);
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download");
+        let ext = p.extension().and_then(|s| s.to_str());
+        for i in 1..1000u32 {
+            let numbered = match ext {
+                Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+                _ => format!("{stem} ({i})"),
+            };
+            candidate = download_dir.join(&numbered);
+            if !candidate.exists() {
+                return (numbered, candidate);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let suffix = format!("{:x}-{:x}", std::process::id(), stamp);
+        let unique = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}-{suffix}.{e}"),
+            _ => format!("{stem}-{suffix}"),
+        };
+        let final_path = download_dir.join(&unique);
+        (unique, final_path)
+    }
 
 #[cfg(feature = "cef-backend")]
 mod backend {
@@ -183,45 +289,6 @@ mod backend {
             || lower.starts_with("blob:https://")
     }
 
-    fn is_dangerous_download(name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        let Some(ext) = std::path::Path::new(&lower)
-            .extension()
-            .and_then(|e| e.to_str())
-        else {
-            return false;
-        };
-        matches!(
-            ext,
-            "sh" | "bash"
-                | "zsh"
-                | "run"
-                | "appimage"
-                | "bin"
-                | "elf"
-                | "desktop"
-                | "py"
-                | "pl"
-                | "rb"
-                | "js"
-                | "mjs"
-                | "cjs"
-                | "exe"
-                | "msi"
-                | "bat"
-                | "cmd"
-                | "ps1"
-                | "vbs"
-                | "jar"
-                | "scr"
-                | "pif"
-                | "hta"
-                | "com"
-                | "dll"
-                | "so"
-        )
-    }
-
     fn generate_audio_token() -> String {
         use std::io::Read;
         let mut bytes = [0u8; 16];
@@ -245,57 +312,6 @@ mod backend {
             || h.ends_with(".youtube-nocookie.com")
             || h == "youtu.be"
             || h.ends_with(".youtu.be")
-    }
-
-    fn sanitize_download_path(download_dir: &std::path::Path, suggested: &str) -> (String, PathBuf) {
-        let raw_name = std::path::Path::new(suggested)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .unwrap_or("download");
-        let clean: String = raw_name
-            .chars()
-            .map(|c| {
-                if matches!(c, '/' | '\\' | '\0') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let clean = if clean.is_empty() || clean == "." || clean == ".." {
-            "download".to_string()
-        } else {
-            clean
-        };
-        let mut candidate = download_dir.join(&clean);
-        if !candidate.exists() {
-            return (clean, candidate);
-        }
-        let p = std::path::Path::new(&clean);
-        let stem = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("download");
-        let ext = p.extension().and_then(|s| s.to_str());
-        for i in 1..1000u32 {
-            let numbered = match ext {
-                Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
-                _ => format!("{stem} ({i})"),
-            };
-            candidate = download_dir.join(&numbered);
-            if !candidate.exists() {
-                return (numbered, candidate);
-            }
-        }
-        let suffix = &generate_audio_token()[..8];
-        let unique = match ext {
-            Some(e) if !e.is_empty() => format!("{stem}-{suffix}.{e}"),
-            _ => format!("{stem}-{suffix}"),
-        };
-        let final_path = download_dir.join(&unique);
-        (unique, final_path)
     }
 
     fn prompt_perm_names(mask: u32) -> Vec<String> {
@@ -556,7 +572,8 @@ mod backend {
         force_dark_web: bool,
         block_youtube_shorts: Arc<AtomicBool>,
         gtk_holds_focus: Arc<AtomicBool>,
-        download_dir: PathBuf,
+        download_dir: Arc<Mutex<PathBuf>>,
+        ask_before_download: Arc<AtomicBool>,
         site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
         pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         next_perm_id: Arc<AtomicU64>,
@@ -1395,11 +1412,41 @@ if(!window.__klyroSpeedHooked){{
         map.get(target_url).map(|(r, _)| r.clone())
     }
 
+    static PENDING_BEFORE_DOWNLOADS: std::sync::OnceLock<
+        Mutex<HashMap<u32, BeforeDownloadCallback>>,
+    > = std::sync::OnceLock::new();
+
+    pub fn pending_before_downloads() -> &'static Mutex<HashMap<u32, BeforeDownloadCallback>> {
+        PENDING_BEFORE_DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn confirm_pending_download(download_key: u32, target_path: &str) -> bool {
+        let cb = pending_before_downloads()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&download_key));
+        if let Some(cb) = cb {
+            let path_str = CefString::from(target_path);
+            cb.cont(Some(&path_str), 0);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_pending_download(download_key: u32) {
+        if let Ok(mut map) = pending_before_downloads().lock() {
+            // Destruir `BeforeDownloadCallback` sem chamar `cont()` cancela o download no CEF.
+            let _ = map.remove(&download_key);
+        }
+        cancel_active_download(download_key);
+    }
+
     static ACTIVE_DOWNLOAD_CALLBACKS: std::sync::OnceLock<
         Mutex<HashMap<u32, DownloadItemCallback>>,
     > = std::sync::OnceLock::new();
 
-    fn active_download_callbacks() -> &'static Mutex<HashMap<u32, DownloadItemCallback>> {
+    pub fn active_download_callbacks() -> &'static Mutex<HashMap<u32, DownloadItemCallback>> {
         ACTIVE_DOWNLOAD_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -1648,31 +1695,54 @@ if(!window.__klyroSpeedHooked){{
                 suggested_name: Option<&CefString>,
                 callback: Option<&mut BeforeDownloadCallback>,
             ) -> ::std::os::raw::c_int {
-                let Some(item) = download_item else { return 0 };
+                let (Some(item), Some(cb)) = (download_item, callback) else {
+                    return 0;
+                };
                 let raw_name = suggested_name
                     .map(|s| s.to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "download".to_string());
-                let (name, full_path) =
-                    sanitize_download_path(&self.shared.download_dir, &raw_name);
-                let file_path = full_path.display().to_string();
+                let base_dir = self
+                    .shared
+                    .download_dir
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let (name, full_path) = super::sanitize_download_path(&base_dir, &raw_name);
                 let url = CefString::from(&item.url()).to_string();
                 let mime_type = CefString::from(&item.mime_type()).to_string();
-                let ask_user = i32::from(is_dangerous_download(&name));
+                let total_bytes = item.total_bytes();
+                let dangerous = super::is_dangerous_download_name(&name);
+                let key = item.id();
 
+                if self.shared.ask_before_download.load(Ordering::Relaxed) || dangerous {
+                    if let Ok(mut map) = pending_before_downloads().lock() {
+                        map.insert(key, cb.clone());
+                    }
+                    let _ = self.shared.tx.send(BrowserEvent::DownloadPromptRequested {
+                        download_key: key,
+                        url,
+                        suggested_name: name,
+                        default_dir: base_dir.display().to_string(),
+                        mime_type,
+                        total_bytes,
+                        is_dangerous: dangerous,
+                    });
+                    return 1;
+                }
+
+                let file_path = full_path.display().to_string();
                 let _ = self.shared.tx.send(BrowserEvent::DownloadStarted {
-                    download_key: item.id(),
+                    download_key: key,
                     url,
                     suggested_name: name,
                     file_path: file_path.clone(),
                     mime_type,
-                    total_bytes: item.total_bytes(),
+                    total_bytes,
                 });
 
-                if let Some(cb) = callback {
-                    let path_str = CefString::from(file_path.as_str());
-                    cb.cont(Some(&path_str), ask_user);
-                }
+                let path_str = CefString::from(file_path.as_str());
+                cb.cont(Some(&path_str), 0);
                 1
             }
 
@@ -2463,7 +2533,8 @@ if(!window.__klyroSpeedHooked){{
         pub force_dark_web: bool,
         pub block_youtube_shorts: Arc<AtomicBool>,
         pub gtk_holds_focus: Arc<AtomicBool>,
-        pub download_dir: PathBuf,
+        pub download_dir: Arc<Mutex<PathBuf>>,
+        pub ask_before_download: Arc<AtomicBool>,
         pub site_permissions: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
         pub pending_permissions: Arc<Mutex<HashMap<u64, PendingPermission>>>,
         pub next_perm_id: Arc<AtomicU64>,
@@ -2495,7 +2566,8 @@ if(!window.__klyroSpeedHooked){{
                 force_dark_web: config.force_dark_web,
                 block_youtube_shorts: Arc::new(AtomicBool::new(config.block_youtube_shorts)),
                 gtk_holds_focus: Arc::new(AtomicBool::new(false)),
-                download_dir: config.resolved_download_dir(),
+                download_dir: Arc::new(Mutex::new(config.resolved_download_dir())),
+                ask_before_download: Arc::new(AtomicBool::new(config.ask_before_download)),
                 site_permissions: Arc::new(Mutex::new(config.allowed_site_permissions.clone())),
                 pending_permissions: Arc::new(Mutex::new(HashMap::new())),
                 next_perm_id: Arc::new(AtomicU64::new(1)),
@@ -2637,7 +2709,8 @@ if(!window.__klyroSpeedHooked){{
                 force_dark_web: self.force_dark_web,
                 block_youtube_shorts: Arc::clone(&self.block_youtube_shorts),
                 gtk_holds_focus: Arc::clone(&self.gtk_holds_focus),
-                download_dir: self.download_dir.clone(),
+                download_dir: Arc::clone(&self.download_dir),
+                ask_before_download: Arc::clone(&self.ask_before_download),
                 site_permissions: Arc::clone(&self.site_permissions),
                 pending_permissions: Arc::clone(&self.pending_permissions),
                 next_perm_id: Arc::clone(&self.next_perm_id),
@@ -2994,6 +3067,48 @@ impl CefHost {
             }
         }
         let _ = (tab_id, url);
+    }
+
+    pub fn set_ask_before_download(&self, enabled: bool) {
+        #[cfg(feature = "cef-backend")]
+        self.real
+            .ask_before_download
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        let _ = enabled;
+    }
+
+    pub fn set_download_dir(&self, dir: std::path::PathBuf) {
+        #[cfg(feature = "cef-backend")]
+        if let Ok(mut g) = self.real.download_dir.lock() {
+            *g = dir;
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        let _ = dir;
+    }
+
+    pub fn start_download_url(&self, active_tab: Option<TabId>, url: &str) -> bool {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplBrowserHost};
+            let browser = self.real.browsers.lock().ok().and_then(|m| {
+                active_tab
+                    .and_then(|id| m.get(&id).cloned())
+                    .or_else(|| m.values().next().cloned())
+            });
+            if let Some(browser) = browser
+                && let Some(host) = browser.host()
+            {
+                let cef_url = cef::CefString::from(url);
+                host.start_download(Some(&cef_url));
+                return true;
+            }
+            false
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            let _ = (active_tab, url);
+            false
+        }
     }
 
     pub fn find(
@@ -3424,7 +3539,13 @@ if(uEl&&user){{setVal(uEl,user);}}
                 ImplBrowser, ImplBrowserHost, ImplMediaAccessCallback,
                 ImplPermissionPromptCallback, PermissionRequestResult, sys,
             };
-            // Cancela quaisquer prompts de permissão pendentes antes de fechar.
+            // Cancela quaisquer prompts de permissão e callbacks de download pendentes antes de fechar.
+            if let Ok(mut map) = backend::pending_before_downloads().lock() {
+                map.clear();
+            }
+            if let Ok(mut map) = backend::active_download_callbacks().lock() {
+                map.clear();
+            }
             let pending_perms: Vec<_> = self
                 .real
                 .pending_permissions
@@ -3501,8 +3622,28 @@ pub fn apply_secure_dns_live(enabled: bool) {
     }
 }
 
+/// Confirma um download pendente em `on_before_download` com o caminho escolhido pelo usuário.
+pub fn confirm_pending_download(download_key: u32, target_path: &str) -> bool {
+    #[cfg(feature = "cef-backend")]
+    {
+        backend::confirm_pending_download(download_key, target_path)
+    }
+    #[cfg(not(feature = "cef-backend"))]
+    {
+        let _ = (download_key, target_path);
+        false
+    }
+}
+
+/// Cancela um download pendente antes ou durante a transferência.
+pub fn cancel_pending_download(download_key: u32) {
+    #[cfg(feature = "cef-backend")]
+    backend::cancel_pending_download(download_key);
+    #[cfg(not(feature = "cef-backend"))]
+    let _ = download_key;
+}
+
 /// Cancela um download em andamento no CEF pelo identificador `download_key`.
-#[allow(dead_code)]
 pub fn cancel_active_download_by_key(download_key: u32) {
     #[cfg(feature = "cef-backend")]
     backend::cancel_active_download(download_key);

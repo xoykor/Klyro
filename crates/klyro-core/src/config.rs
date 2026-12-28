@@ -107,6 +107,8 @@ pub struct KlyroConfig {
     /// Limpeza automática da área de transferência após copiar senha (segundos).
     pub clipboard_clear_seconds: u64,
     pub download_dir: Option<PathBuf>,
+    /// Pergunta se deseja baixar e onde salvar antes de iniciar cada download.
+    pub ask_before_download: bool,
 }
 
 impl Default for KlyroConfig {
@@ -134,6 +136,7 @@ impl Default for KlyroConfig {
             low_ram_mode: true,
             clipboard_clear_seconds: 30,
             download_dir: None,
+            ask_before_download: true,
         }
     }
 }
@@ -292,5 +295,16 @@ impl KlyroPaths {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_without_ask_before_download_defaults_to_true() {
+        let cfg: KlyroConfig = toml::from_str("theme = \"dark\"\n").unwrap();
+        assert!(cfg.ask_before_download);
     }
 }
