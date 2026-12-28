@@ -122,9 +122,47 @@ impl Storage {
         let conn = Connection::open(path)
             .with_context(|| format!("Falha ao abrir banco SQLite {}", path.display()))?;
         Self::init_schema(&conn)?;
+        Self::reconcile_stale_downloads(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    fn reconcile_stale_downloads(conn: &Connection) -> Result<()> {
+        let stale: Vec<(i64, String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, file_path, total_bytes FROM downloads WHERE status = 'in_progress'",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (id, file_path, total_bytes) in stale {
+            let completed_len = std::fs::metadata(&file_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0)
+                .and_then(|m| {
+                    let len = i64::try_from(m.len()).ok()?;
+                    if total_bytes <= 0 || len == total_bytes {
+                        Some(len)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(len) = completed_len {
+                conn.execute(
+                    "UPDATE downloads SET status = 'completed', received_bytes = ?1 WHERE id = ?2",
+                    params![len, id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE downloads SET status = 'failed' WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -537,6 +575,12 @@ impl Storage {
         Ok(())
     }
 
+    pub fn remove_download(&self, id: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     // ---- Sessão ----
 
     pub fn save_session(&self, tabs: &[SessionTab]) -> Result<()> {
@@ -648,5 +692,43 @@ mod tests {
             1
         );
         assert!(storage.list_history("", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconciles_stale_in_progress_downloads_and_removes_individual_row() {
+        let dir = std::env::temp_dir().join("klyro_storage_stale_dl_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.sqlite3");
+        let missing_file = dir.join("missing.jpg").display().to_string();
+        let done_file = dir.join("done.jpg");
+        std::fs::write(&done_file, vec![0u8; 42]).unwrap();
+        let done_file_str = done_file.display().to_string();
+
+        let (id_missing, id_done) = {
+            let s = Storage::open(&db_path).unwrap();
+            let a = s
+                .add_download("https://example.com/missing.jpg", &missing_file, 100)
+                .unwrap();
+            let b = s
+                .add_download("https://example.com/done.jpg", &done_file_str, 42)
+                .unwrap();
+            (a, b)
+        };
+
+        let reopened = Storage::open(&db_path).unwrap();
+        let list = reopened.list_downloads(10).unwrap();
+        let row_missing = list.iter().find(|d| d.id == id_missing).unwrap();
+        let row_done = list.iter().find(|d| d.id == id_done).unwrap();
+        assert_eq!(row_missing.status, DownloadStatus::Failed);
+        assert_eq!(row_done.status, DownloadStatus::Completed);
+        assert_eq!(row_done.received_bytes, 42);
+
+        reopened.remove_download(id_missing).unwrap();
+        let list_after = reopened.list_downloads(10).unwrap();
+        assert_eq!(list_after.len(), 1);
+        assert_eq!(list_after[0].id, id_done);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

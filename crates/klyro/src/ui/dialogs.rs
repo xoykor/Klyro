@@ -1534,7 +1534,10 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
         .hexpand(true)
         .css_classes(["dim-label"])
         .build();
-    let clear_btn = gtk::Button::with_label("Limpar concluídos");
+    let clear_btn = gtk::Button::with_label("Limpar histórico");
+    clear_btn.set_tooltip_text(Some(
+        "Remover da lista todos os downloads concluídos, cancelados ou com falha",
+    ));
     top.append(&info);
     top.append(&clear_btn);
     dl_box.append(&top);
@@ -1546,9 +1549,12 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
     scroll.set_child(Some(&list));
     dl_box.append(&scroll);
 
+    let fill_slot: Rc<std::cell::RefCell<Option<Rc<dyn Fn()>>>> =
+        Rc::new(std::cell::RefCell::new(None));
     let fill: Rc<dyn Fn()> = {
         let state = state.clone();
         let list = list.clone();
+        let fill_slot = fill_slot.clone();
         Rc::new(move || {
             while let Some(c) = list.first_child() {
                 list.remove(&c);
@@ -1559,25 +1565,94 @@ pub fn build_downloads_content(state: SharedState) -> (gtk::Widget, Rc<dyn Fn()>
                     &adw::ActionRow::builder()
                         .title("Nenhum download ainda")
                         .subtitle("Os arquivos serão salvos na sua pasta Downloads.")
+                        .use_markup(false)
                         .build(),
                 );
                 return;
             }
             for item in items {
-                let title_esc = gtk::glib::markup_escape_text(&item.file_path);
-                let sub_esc = gtk::glib::markup_escape_text(&format!(
-                    "{} — {}",
-                    item.status.label(),
-                    item.url
-                ));
+                let path = std::path::Path::new(&item.file_path);
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&item.file_path);
+                let subtitle = match item.status {
+                    klyro_core::DownloadStatus::InProgress => {
+                        if item.total_bytes > 0 {
+                            format!(
+                                "Baixando ({} / {}) — {}",
+                                format_bytes(item.received_bytes.max(0) as u64),
+                                format_bytes(item.total_bytes.max(0) as u64),
+                                item.url
+                            )
+                        } else {
+                            format!("Baixando — {}", item.url)
+                        }
+                    }
+                    klyro_core::DownloadStatus::Completed => {
+                        if item.received_bytes > 0 {
+                            format!(
+                                "Concluído ({}) — {}",
+                                format_bytes(item.received_bytes.max(0) as u64),
+                                item.url
+                            )
+                        } else {
+                            format!("Concluído — {}", item.url)
+                        }
+                    }
+                    klyro_core::DownloadStatus::Failed => format!("Falhou — {}", item.url),
+                    klyro_core::DownloadStatus::Cancelled => format!("Cancelado — {}", item.url),
+                };
                 let row = adw::ActionRow::builder()
-                    .title(title_esc.as_str())
-                    .subtitle(sub_esc.as_str())
+                    .title(title)
+                    .subtitle(&subtitle)
+                    .use_markup(false)
                     .build();
+                row.set_tooltip_text(Some(&item.file_path));
+
+                if item.status == klyro_core::DownloadStatus::Completed && path.exists() {
+                    let open_btn = gtk::Button::from_icon_name("folder-open-symbolic");
+                    open_btn.add_css_class("flat");
+                    open_btn.set_valign(gtk::Align::Center);
+                    open_btn.set_tooltip_text(Some("Mostrar na pasta Downloads"));
+                    let parent_dir = path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| state.borrow().config.resolved_download_dir());
+                    open_btn.connect_clicked(move |_| {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(&parent_dir)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    });
+                    row.add_suffix(&open_btn);
+                }
+
+                if item.status != klyro_core::DownloadStatus::InProgress {
+                    let del_btn = gtk::Button::from_icon_name("user-trash-symbolic");
+                    del_btn.add_css_class("flat");
+                    del_btn.set_valign(gtk::Align::Center);
+                    del_btn.set_tooltip_text(Some("Remover da lista"));
+                    let state_del = state.clone();
+                    let slot_del = fill_slot.clone();
+                    let item_id = item.id;
+                    del_btn.connect_clicked(move |_| {
+                        let _ = state_del.borrow().storage.remove_download(item_id);
+                        if let Some(f) = slot_del.borrow().as_ref() {
+                            f();
+                        }
+                    });
+                    row.add_suffix(&del_btn);
+                }
+
                 list.append(&row);
             }
         })
     };
+    *fill_slot.borrow_mut() = Some(fill.clone());
 
     fill();
     {

@@ -3856,11 +3856,14 @@ pub fn build_window(
                         total_bytes,
                         completed,
                         cancelled,
+                        failed,
                     } => {
                         let entry = download_ids.borrow().get(&download_key).cloned();
                         if let Some((db_id, file_path, is_pdf)) = entry {
                             let status = if cancelled {
                                 klyro_core::DownloadStatus::Cancelled
+                            } else if failed {
+                                klyro_core::DownloadStatus::Failed
                             } else if completed {
                                 klyro_core::DownloadStatus::Completed
                             } else {
@@ -3872,10 +3875,11 @@ pub fn build_window(
                                 total_bytes,
                                 status,
                             );
-                            if completed || cancelled {
+                            let finished = completed || cancelled || failed;
+                            if finished {
                                 download_ids.borrow_mut().remove(&download_key);
                                 dl_prog_map.borrow_mut().remove(&download_key);
-                                if completed && !cancelled && is_pdf {
+                                if completed && !cancelled && !failed && is_pdf {
                                     // Abre PDFs automaticamente em nova aba (funciona inclusive para
                                     // PDFs gerados via POST/attachment como histórico e declaração do SIGAA).
                                     let uri = gtk::gio::File::for_path(&file_path).uri();
@@ -3927,7 +3931,7 @@ pub fn build_window(
                                 hdr_dl_btn.remove_css_class("klyro-dl-start");
                                 side_dl_btn.remove_css_class("klyro-dl-active");
                                 hdr_dl_bar.set_visible(false);
-                                if completed && !cancelled {
+                                if completed && !cancelled && !failed {
                                     let done_gen = dl_done_gen.get().wrapping_add(1);
                                     dl_done_gen.set(done_gen);
                                     hdr_dl_btn.add_css_class("klyro-dl-done");
@@ -3947,6 +3951,8 @@ pub fn build_window(
                                             }
                                         },
                                     );
+                                } else if failed {
+                                    hdr_dl_btn.set_tooltip_text(Some("Falha no download (Ctrl+J)"));
                                 } else {
                                     hdr_dl_btn.set_tooltip_text(Some("Downloads (Ctrl+J)"));
                                 }

@@ -61,7 +61,7 @@ pub enum BrowserEvent {
     NewTabRequested { url: String, incognito: bool, activate: bool },
     CopyToClipboard { text: String },
     DownloadStarted { download_key: u32, url: String, suggested_name: String, file_path: String, mime_type: String, total_bytes: i64 },
-    DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool },
+    DownloadUpdated { download_key: u32, received_bytes: i64, total_bytes: i64, completed: bool, cancelled: bool, failed: bool },
     CredentialsSubmitted { origin: String, username: String, password: String },
     PermissionRequested { request_id: u64, origin: String, permissions: Vec<String> },
     FileDialogRequested {
@@ -1362,6 +1362,57 @@ if(!window.__klyroSpeedHooked){{
         }
     }
 
+    static PENDING_MEDIA_REFERRERS: std::sync::OnceLock<
+        Mutex<HashMap<String, (String, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+
+    fn record_pending_media_referrer(target_url: &str, referrer_url: &str) {
+        let target = target_url.trim();
+        let referer = referrer_url.trim();
+        if target.is_empty() || referer.is_empty() {
+            return;
+        }
+        // Nunca faz downgrade de Referer HTTPS para requisição HTTP em texto plano.
+        if referer.starts_with("https://") && !target.starts_with("https://") {
+            return;
+        }
+        if !referer.starts_with("https://") && !referer.starts_with("http://") {
+            return;
+        }
+        let map_lock = PENDING_MEDIA_REFERRERS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut map) = map_lock.lock() {
+            let now = std::time::Instant::now();
+            map.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 30);
+            map.insert(target.to_string(), (referer.to_string(), now));
+        }
+    }
+
+    fn lookup_pending_media_referrer(target_url: &str) -> Option<String> {
+        let map_lock = PENDING_MEDIA_REFERRERS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_lock.lock().ok()?;
+        let now = std::time::Instant::now();
+        map.retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 30);
+        map.get(target_url).map(|(r, _)| r.clone())
+    }
+
+    static ACTIVE_DOWNLOAD_CALLBACKS: std::sync::OnceLock<
+        Mutex<HashMap<u32, DownloadItemCallback>>,
+    > = std::sync::OnceLock::new();
+
+    fn active_download_callbacks() -> &'static Mutex<HashMap<u32, DownloadItemCallback>> {
+        ACTIVE_DOWNLOAD_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn cancel_active_download(download_key: u32) {
+        let cb = active_download_callbacks()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&download_key));
+        if let Some(cb) = cb {
+            cb.cancel();
+        }
+    }
+
     wrap_resource_request_handler! {
         struct KlyroResourceRequest {
             shared: TabShared,
@@ -1379,6 +1430,14 @@ if(!window.__klyroSpeedHooked){{
                     return ReturnValue::CONTINUE;
                 };
                 let req_url = CefString::from(&req.url()).to_string();
+                if CefString::from(&req.referrer_url()).to_string().is_empty()
+                    && let Some(saved_ref) = lookup_pending_media_referrer(&req_url)
+                {
+                    let ref_cef = CefString::from(saved_ref.as_str());
+                    req.set_referrer(Some(&ref_cef), ReferrerPolicy::default());
+                    let hdr_name = CefString::from("Referer");
+                    req.set_header_by_name(Some(&hdr_name), Some(&ref_cef), 1);
+                }
                 let rtype = resource_type_str(req.resource_type());
                 let mut source_url = if rtype == "document" {
                     req_url.clone()
@@ -1621,15 +1680,32 @@ if(!window.__klyroSpeedHooked){{
                 &self,
                 _browser: Option<&mut Browser>,
                 download_item: Option<&mut DownloadItem>,
-                _callback: Option<&mut DownloadItemCallback>,
+                callback: Option<&mut DownloadItemCallback>,
             ) {
                 let Some(item) = download_item else { return };
+                let key = item.id();
+                let completed = item.is_complete() != 0;
+                let cancelled = item.is_canceled() != 0;
+                let failed = !completed
+                    && !cancelled
+                    && (item.is_interrupted() != 0
+                        || (item.is_valid() != 0 && item.is_in_progress() == 0));
+                if let Some(cb) = callback
+                    && let Ok(mut map) = active_download_callbacks().lock()
+                {
+                    if completed || cancelled || failed {
+                        map.remove(&key);
+                    } else {
+                        map.insert(key, cb.clone());
+                    }
+                }
                 let _ = self.shared.tx.send(BrowserEvent::DownloadUpdated {
-                    download_key: item.id(),
+                    download_key: key,
                     received_bytes: item.received_bytes(),
                     total_bytes: item.total_bytes(),
-                    completed: item.is_complete() != 0,
-                    cancelled: item.is_canceled() != 0,
+                    completed,
+                    cancelled,
+                    failed,
                 });
             }
         }
@@ -1760,6 +1836,15 @@ if(!window.__klyroSpeedHooked){{
                     CMD_OPEN_IMAGE_NEW_TAB => {
                         let url = CefString::from(&params.source_url()).to_string();
                         if is_safe_popup_url(&url) {
+                            let page_ref = {
+                                let f = CefString::from(&params.frame_url()).to_string();
+                                if !f.is_empty() && f != "about:blank" {
+                                    f
+                                } else {
+                                    CefString::from(&params.page_url()).to_string()
+                                }
+                            };
+                            record_pending_media_referrer(&url, &page_ref);
                             let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
                                 url,
                                 incognito: self.shared.incognito,
@@ -1773,6 +1858,15 @@ if(!window.__klyroSpeedHooked){{
                         if !url.is_empty()
                             && let Some(host) = browser.and_then(|b| b.host())
                         {
+                            let page_ref = {
+                                let f = CefString::from(&params.frame_url()).to_string();
+                                if !f.is_empty() && f != "about:blank" {
+                                    f
+                                } else {
+                                    CefString::from(&params.page_url()).to_string()
+                                }
+                            };
+                            record_pending_media_referrer(&url, &page_ref);
                             let cef_url = CefString::from(url.as_str());
                             host.start_download(Some(&cef_url));
                             return 1;
@@ -3405,4 +3499,13 @@ pub fn apply_secure_dns_live(enabled: bool) {
     {
         let _ = enabled;
     }
+}
+
+/// Cancela um download em andamento no CEF pelo identificador `download_key`.
+#[allow(dead_code)]
+pub fn cancel_active_download_by_key(download_key: u32) {
+    #[cfg(feature = "cef-backend")]
+    backend::cancel_active_download(download_key);
+    #[cfg(not(feature = "cef-backend"))]
+    let _ = download_key;
 }
