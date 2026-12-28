@@ -284,10 +284,16 @@ pub fn show_passwords_dialog(
                                 bw_sync_btn.set_sensitive(false);
                                 bw_from_ff_btn.set_sensitive(false);
                                 bw_mirror_btn.set_sensitive(false);
+                                let locked_hint = match backend {
+                                    BitwardenBackend::Bw => {
+                                        "Clique em Desbloquear para digitar sua senha mestra (sessão apenas em memória)."
+                                    }
+                                    _ => "A janela nativa de senha (pinentry) será aberta ao desbloquear.",
+                                };
                                 bw_list.append(
                                     &adw::ActionRow::builder()
                                         .title("Cofre bloqueado")
-                                        .subtitle("A janela nativa de senha (pinentry) será aberta ao desbloquear.")
+                                        .subtitle(locked_hint)
                                         .use_markup(false)
                                         .build(),
                                 );

@@ -19,9 +19,9 @@ pub enum BitwardenBackend {
 impl BitwardenBackend {
     pub fn detect() -> Self {
         // Prefere o CLI oficial `bw` (suporta Bitwarden EU, 2FA e OTP sem o bug 400 do rbw 1.15).
-        if has_binary("bw") {
+        if resolve_binary("bw").is_some() {
             Self::Bw
-        } else if has_binary("rbw") {
+        } else if resolve_binary("rbw").is_some() {
             Self::Rbw
         } else {
             Self::None
@@ -66,29 +66,58 @@ pub struct BitwardenSecret {
     pub uris: Vec<String>,
 }
 
-fn has_binary(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
+fn is_executable_file(candidate: &std::path::Path) -> bool {
+    if !candidate.is_file() {
         return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = candidate.metadata()
-                    && (meta.permissions().mode() & 0o111) != 0
-                {
-                    return true;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        candidate
+            .metadata()
+            .map(|meta| (meta.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_binary(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
             }
         }
     }
-    false
+    // Quando o navegador é iniciado pelo atalho `.desktop` / D-Bus do KDE/GNOME,
+    // `~/.local/bin` frequentemente não consta no `PATH` da sessão gráfica.
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for rel in [".local/bin", ".cargo/bin"] {
+            let candidate = home.join(rel).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for sys_dir in ["/usr/local/bin", "/usr/bin"] {
+        let candidate = std::path::Path::new(sys_dir).join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn bw_bin() -> std::path::PathBuf {
+    resolve_binary("bw").unwrap_or_else(|| std::path::PathBuf::from("bw"))
+}
+
+fn rbw_bin() -> std::path::PathBuf {
+    resolve_binary("rbw").unwrap_or_else(|| std::path::PathBuf::from("rbw"))
 }
 
 static BW_SESSION: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
@@ -123,7 +152,7 @@ fn set_bw_session(session: Option<String>) {
 }
 
 fn bw_command() -> Command {
-    let mut cmd = Command::new("bw");
+    let mut cmd = Command::new(bw_bin());
     cmd.env("BW_NOINTERACTION", "true");
     if let Some(sess) = current_bw_session() {
         cmd.env("BW_SESSION", sess);
@@ -138,7 +167,7 @@ pub fn bitwarden_status() -> BitwardenStatus {
         BitwardenBackend::None => BitwardenStatus::NotInstalled,
         BitwardenBackend::Rbw => {
             // `rbw unlocked` sai com 0 se desbloqueado, não-zero se bloqueado/não configurado.
-            if let Ok(out) = Command::new("rbw").arg("unlocked").output() {
+            if let Ok(out) = Command::new(rbw_bin()).arg("unlocked").output() {
                 if out.status.success() {
                     return BitwardenStatus::Unlocked { backend };
                 }
@@ -201,7 +230,7 @@ pub fn bitwarden_status() -> BitwardenStatus {
 pub fn bitwarden_unlock_with_password(password: &str) -> Result<()> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Bw => {
-            let out = Command::new("bw")
+            let out = Command::new(bw_bin())
                 .args(["unlock", "--raw", "--passwordenv", "KLYRO_BW_PW"])
                 .env("KLYRO_BW_PW", password)
                 .env("BW_NOINTERACTION", "true")
@@ -226,17 +255,23 @@ pub fn bitwarden_unlock_with_password(password: &str) -> Result<()> {
 pub fn bitwarden_unlock() -> Result<()> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let out = Command::new("rbw")
+            let out = Command::new(rbw_bin())
                 .arg("unlock")
                 .output()
                 .context("Falha ao executar rbw unlock")?;
             if !out.status.success() {
-                bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if err.contains("400") {
+                    bail!(
+                        "{err} (o rbw 1.15 tem incompatibilidade HTTP 400 com Bitwarden EU/2FA; instale o CLI oficial `bw`)"
+                    );
+                }
+                bail!("{err}");
             }
             Ok(())
         }
-        BitwardenBackend::Bw => bail!("Com o CLI oficial `bw`, desbloqueie no terminal e exporte BW_SESSION."),
-        BitwardenBackend::None => bail!("Instale o cliente `rbw` (ex.: sudo pacman -S rbw)."),
+        BitwardenBackend::Bw => bail!("Com o CLI oficial `bw`, desbloqueie informando a senha mestra."),
+        BitwardenBackend::None => bail!("Instale o cliente `bw` ou `rbw`."),
     }
 }
 
@@ -244,7 +279,7 @@ pub fn bitwarden_unlock() -> Result<()> {
 pub fn bitwarden_lock() -> Result<()> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let out = Command::new("rbw")
+            let out = Command::new(rbw_bin())
                 .arg("lock")
                 .output()
                 .context("Falha ao executar rbw lock")?;
@@ -256,7 +291,7 @@ pub fn bitwarden_lock() -> Result<()> {
         BitwardenBackend::Bw => {
             BW_LOCKED_EXPLICITLY.store(true, std::sync::atomic::Ordering::Relaxed);
             set_bw_session(None);
-            let out = Command::new("bw")
+            let out = Command::new(bw_bin())
                 .env("BW_NOINTERACTION", "true")
                 .arg("lock")
                 .output()
@@ -274,7 +309,7 @@ pub fn bitwarden_lock() -> Result<()> {
 pub fn bitwarden_sync() -> Result<()> {
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let out = Command::new("rbw")
+            let out = Command::new(rbw_bin())
                 .arg("sync")
                 .output()
                 .context("Falha ao executar rbw sync")?;
@@ -301,7 +336,7 @@ pub fn bitwarden_sync() -> Result<()> {
 pub fn bitwarden_list(query: &str) -> Result<Vec<BitwardenEntry>> {
     let entries = match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let out = Command::new("rbw")
+            let out = Command::new(rbw_bin())
                 .args(["list", "--fields", "id,name,user,folder"])
                 .output()
                 .context("Falha ao executar rbw list")?;
@@ -406,7 +441,7 @@ pub fn bitwarden_get_password(id: &str) -> Result<String> {
     ensure_safe_item_id(id)?;
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let out = Command::new("rbw")
+            let out = Command::new(rbw_bin())
                 .args(["get", "--", id])
                 .output()
                 .context("Falha ao executar rbw get")?;
@@ -440,7 +475,7 @@ pub fn bitwarden_get_secret(id: &str) -> Result<BitwardenSecret> {
     ensure_safe_item_id(id)?;
     match BitwardenBackend::detect() {
         BitwardenBackend::Rbw => {
-            let out = Command::new("rbw")
+            let out = Command::new(rbw_bin())
                 .args(["get", "--raw", "--", id])
                 .output()
                 .context("Falha ao executar rbw get --raw")?;
@@ -817,5 +852,22 @@ mod tests {
         // Não permite downgrade de HTTPS para HTTP.
         let downgrade = filter_entries_for_origin(entries, "http://github.com");
         assert!(downgrade.is_empty());
+    }
+
+    #[test]
+    fn resolve_binary_checks_home_local_bin_fallback() {
+        let tmp = std::env::temp_dir().join("klyro_bw_resolve_test");
+        let local_bin = tmp.join(".local/bin");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let fake_bw = local_bin.join("klyro_fake_bw_test");
+        std::fs::write(&fake_bw, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bw, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(is_executable_file(&fake_bw));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

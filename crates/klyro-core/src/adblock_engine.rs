@@ -385,6 +385,211 @@ impl AdblockEngine {
             false
         }
     }
+
+    pub fn record_blocked(&self, count: u64) {
+        if count > 0 {
+            self.total_blocked.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Indica se o corpo HTTP de uma resposta first-party do YouTube deve passar pelo
+    /// filtro de stream `YoutubeJsonPruneStream` (equivalente ao `filterResponseData` /
+    /// `replace=/"adPlacements"/"no_ads"/` do uBlock Origin no Firefox).
+    pub fn should_filter_youtube_response(
+        &self,
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        mime_type: &str,
+    ) -> bool {
+        if !self.is_enabled() || !Self::is_http_url(request_url) {
+            return false;
+        }
+        if !matches!(
+            resource_type,
+            "document" | "subdocument" | "xmlhttprequest" | "other"
+        ) {
+            return false;
+        }
+        let Some(req_host) = extract_host(request_url) else {
+            return false;
+        };
+        if !is_youtube_page_host(&req_host) || self.is_host_allowed(&req_host) {
+            return false;
+        }
+        if !source_url.is_empty()
+            && let Some(src_host) = extract_host(source_url)
+            && self.is_host_allowed(&src_host)
+        {
+            return false;
+        }
+        let mime = mime_type.trim().to_ascii_lowercase();
+        if !mime.is_empty()
+            && !mime.contains("html")
+            && !mime.contains("json")
+            && !mime.contains("text")
+            && !mime.contains("javascript")
+        {
+            return false;
+        }
+        if matches!(resource_type, "document" | "subdocument") {
+            return true;
+        }
+        let Ok(parsed) = url::Url::parse(request_url) else {
+            return false;
+        };
+        let path = parsed.path();
+        path.starts_with("/youtubei/v1/")
+            || path.starts_with("/watch")
+            || path.starts_with("/playlist")
+            || path.starts_with("/live")
+            || path.starts_with("/shorts")
+            || path.starts_with("/embed")
+    }
+}
+
+fn is_youtube_page_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "youtube.com"
+        || h.ends_with(".youtube.com")
+        || h == "youtube-nocookie.com"
+        || h.ends_with(".youtube-nocookie.com")
+}
+
+/// Pares `(needle, replacement)` de mesmo comprimento em bytes para neutralizar
+/// os slots de anúncio in-stream do YouTube antes do V8 compilar/interpretar o JSON ou HTML,
+/// sem alterar `Content-Length` nem tocar em `window.fetch` / `JSON.parse`.
+const YT_PRUNE_PATTERNS: &[(&[u8], &[u8])] = &[
+    (b"\"adPlacements\"", b"\"noPlacements\""),
+    (b"\"playerAds\"", b"\"noPlayAds\""),
+    (b"\"adSlots\"", b"\"noSlots\""),
+    (
+        b"\"adBreakHeartbeatParams\"",
+        b"\"noBreakHeartbeatParams\"",
+    ),
+    (b"\\\"adPlacements\\\"", b"\\\"noPlacements\\\""),
+    (b"\\\"playerAds\\\"", b"\\\"noPlayAds\\\""),
+    (b"\\\"adSlots\\\"", b"\\\"noSlots\\\""),
+    (
+        b"\\\"adBreakHeartbeatParams\\\"",
+        b"\\\"noBreakHeartbeatParams\\\"",
+    ),
+];
+
+/// Filtro de stream incremental compatível com o contrato `CefResponseFilter::Filter`.
+/// Mantém apenas sufixos parciais que possam cruzar fronteiras de chunks TCP/Mojo.
+#[derive(Default)]
+pub struct YoutubeJsonPruneStream {
+    buf: Vec<u8>,
+    overflow: bool,
+}
+
+impl YoutubeJsonPruneStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Processa um chunk de entrada (`Some(inp)`) ou flush de overflow/EOF (`None`),
+    /// escrevendo em `data_out` e retornando `(in_read, out_written, need_more_data, replacements)`.
+    pub fn process(
+        &mut self,
+        data_in: Option<&[u8]>,
+        data_out: &mut [u8],
+    ) -> (usize, usize, bool, u64) {
+        let out_cap = data_out.len();
+        if out_cap == 0 {
+            return (0, 0, true, 0);
+        }
+
+        match data_in {
+            Some(inp) if !inp.is_empty() => {
+                let in_read = inp.len();
+                self.buf.extend_from_slice(inp);
+                let replaced = replace_yt_ad_keys_in_place(&mut self.buf);
+                let keep_tail = trailing_partial_prefix_len(&self.buf);
+                let emit_avail = self.buf.len().saturating_sub(keep_tail);
+                let write_n = emit_avail.min(out_cap);
+                if write_n > 0 {
+                    data_out[..write_n].copy_from_slice(&self.buf[..write_n]);
+                    self.buf.drain(..write_n);
+                }
+                self.overflow = write_n == out_cap && !self.buf.is_empty();
+                (in_read, write_n, !self.buf.is_empty(), replaced)
+            }
+            _ => {
+                if self.overflow {
+                    let keep_tail = trailing_partial_prefix_len(&self.buf);
+                    let emit_avail = self.buf.len().saturating_sub(keep_tail);
+                    let write_n = emit_avail.min(out_cap);
+                    if write_n > 0 {
+                        data_out[..write_n].copy_from_slice(&self.buf[..write_n]);
+                        self.buf.drain(..write_n);
+                    }
+                    self.overflow = write_n == out_cap && !self.buf.is_empty();
+                    (0, write_n, !self.buf.is_empty(), 0)
+                } else {
+                    // `Drain(true)` no EOF da resposta HTTP: descarrega qualquer sufixo retido.
+                    let write_n = self.buf.len().min(out_cap);
+                    if write_n > 0 {
+                        data_out[..write_n].copy_from_slice(&self.buf[..write_n]);
+                        self.buf.drain(..write_n);
+                    }
+                    (0, write_n, !self.buf.is_empty(), 0)
+                }
+            }
+        }
+    }
+}
+
+fn replace_yt_ad_keys_in_place(buf: &mut [u8]) -> u64 {
+    let len = buf.len();
+    if len < 9 {
+        return 0;
+    }
+    let mut replaced = 0u64;
+    let mut i = 0usize;
+    while i + 9 <= len {
+        let b = buf[i];
+        if b == b'"' || b == b'\\' {
+            let rem = len - i;
+            let mut matched_len = 0usize;
+            for &(needle, repl) in YT_PRUNE_PATTERNS {
+                debug_assert_eq!(needle.len(), repl.len());
+                let nlen = needle.len();
+                if rem >= nlen && &buf[i..i + nlen] == needle {
+                    buf[i..i + nlen].copy_from_slice(repl);
+                    replaced += 1;
+                    matched_len = nlen;
+                    break;
+                }
+            }
+            if matched_len > 0 {
+                i += matched_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    replaced
+}
+
+fn trailing_partial_prefix_len(buf: &[u8]) -> usize {
+    let len = buf.len();
+    if len == 0 {
+        return 0;
+    }
+    let max_k = 25.min(len);
+    for k in (1..=max_k).rev() {
+        let tail = &buf[len - k..];
+        if (tail[0] == b'"' || tail[0] == b'\\')
+            && YT_PRUNE_PATTERNS
+                .iter()
+                .any(|(needle, _)| needle.len() > k && &needle[..k] == tail)
+        {
+            return k;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
@@ -458,5 +663,116 @@ mod tests {
         assert!(js.contains("a[href^=\\\"/ms/u/\\\"]"));
         assert!(js.contains("[id^=\\\"ad-skin-\\\"]"));
         assert!(js.contains("ins.adsbygoogle"));
+    }
+
+    #[test]
+    fn youtube_stream_pruner_handles_split_chunks_and_small_output_buffers() {
+        let payload = br#"<html><script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"Id3wMx1wqGk"},"adPlacements":[{"adPlacementRenderer":{}}],"playerAds":[{"playerLegacyDesktopWatchAdsRenderer":{}}],"adSlots":[{"adSlotRenderer":{}}],"adBreakHeartbeatParams":"Q0FB"};var escaped = "{\"adPlacements\":[1],\"playerAds\":[2],\"adSlots\":[3]}";</script></html>"#;
+
+        for &(in_step, out_cap) in &[(1usize, 1usize), (3, 7), (5, 64), (13, 4096), (1024, 65536)] {
+            let mut filter = YoutubeJsonPruneStream::new();
+            let mut out_all = Vec::with_capacity(payload.len());
+            let mut total_replaced = 0u64;
+            let mut last_need_more = true;
+
+            for chunk in payload.chunks(in_step) {
+                let mut pos = 0usize;
+                loop {
+                    let mut out_buf = vec![0u8; out_cap];
+                    let inp = if pos < chunk.len() {
+                        Some(&chunk[pos..])
+                    } else {
+                        None
+                    };
+                    let (in_read, out_written, need_more, rep) =
+                        filter.process(inp, &mut out_buf);
+                    if let Some(rem) = inp {
+                        assert!(in_read <= rem.len());
+                        if out_written == 0 {
+                            assert_eq!(in_read, rem.len());
+                        }
+                        pos += in_read;
+                    }
+                    out_all.extend_from_slice(&out_buf[..out_written]);
+                    total_replaced += rep;
+                    last_need_more = need_more;
+
+                    if pos < chunk.len() {
+                        continue;
+                    }
+                    if out_written == out_cap && last_need_more {
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            // Simula `ResponseFilterWrapper::Drain(true)` no EOF.
+            if last_need_more {
+                loop {
+                    let mut out_buf = vec![0u8; out_cap];
+                    let (_, out_written, need_more, rep) = filter.process(None, &mut out_buf);
+                    out_all.extend_from_slice(&out_buf[..out_written]);
+                    total_replaced += rep;
+                    if !need_more {
+                        break;
+                    }
+                }
+            }
+
+            assert_eq!(out_all.len(), payload.len(), "step=({in_step},{out_cap})");
+            assert_eq!(total_replaced, 7, "step=({in_step},{out_cap})");
+            let text = String::from_utf8(out_all).unwrap();
+            assert!(!text.contains("\"adPlacements\""));
+            assert!(!text.contains("\"playerAds\""));
+            assert!(!text.contains("\"adSlots\""));
+            assert!(!text.contains("\"adBreakHeartbeatParams\""));
+            assert!(!text.contains("\\\"adPlacements\\\""));
+            assert!(text.contains("\"noPlacements\""));
+            assert!(text.contains("\"noPlayAds\""));
+            assert!(text.contains("\"noSlots\""));
+            assert!(text.contains("\"Id3wMx1wqGk\""));
+        }
+    }
+
+    #[test]
+    fn youtube_response_filter_matching_respects_types_and_allowlist() {
+        let tmp = std::env::temp_dir().join("klyro_adblock_yt_match_test");
+        let _ = fs::create_dir_all(&tmp);
+        let engine = AdblockEngine::new(&tmp, true, BTreeSet::new());
+
+        assert!(engine.should_filter_youtube_response(
+            "https://www.youtube.com/watch?v=Id3wMx1wqGk",
+            "https://www.youtube.com/watch?v=Id3wMx1wqGk",
+            "document",
+            "text/html"
+        ));
+        assert!(engine.should_filter_youtube_response(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "https://www.youtube.com/watch?v=Id3wMx1wqGk",
+            "xmlhttprequest",
+            "application/json"
+        ));
+        // Nunca filtra bundles JS externos nem streams de vídeo/imagem.
+        assert!(!engine.should_filter_youtube_response(
+            "https://www.youtube.com/s/player/abc/base.js",
+            "https://www.youtube.com/watch?v=Id3wMx1wqGk",
+            "script",
+            "text/javascript"
+        ));
+        assert!(!engine.should_filter_youtube_response(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?id=1",
+            "https://www.youtube.com/watch?v=Id3wMx1wqGk",
+            "xmlhttprequest",
+            "video/mp4"
+        ));
+
+        engine.toggle_host("www.youtube.com");
+        assert!(!engine.should_filter_youtube_response(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "https://www.youtube.com/watch?v=Id3wMx1wqGk",
+            "xmlhttprequest",
+            "application/json"
+        ));
     }
 }

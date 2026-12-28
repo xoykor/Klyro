@@ -17,7 +17,7 @@ pub mod themes;
 pub mod url_bar;
 pub mod vault;
 
-pub use adblock_engine::{AdblockEngine, DEFAULT_FILTER_LISTS};
+pub use adblock_engine::{AdblockEngine, DEFAULT_FILTER_LISTS, YoutubeJsonPruneStream};
 pub use bitwarden::{
     BitwardenBackend, BitwardenEntry, BitwardenSecret, BitwardenStatus, bitwarden_get_password,
     bitwarden_get_secret, bitwarden_list, bitwarden_list_for_url, bitwarden_list_secrets,

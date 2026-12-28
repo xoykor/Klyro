@@ -241,6 +241,8 @@ mod backend {
         let h = host.to_ascii_lowercase();
         h == "youtube.com"
             || h.ends_with(".youtube.com")
+            || h == "youtube-nocookie.com"
+            || h.ends_with(".youtube-nocookie.com")
             || h == "youtu.be"
             || h.ends_with(".youtu.be")
     }
@@ -820,6 +822,7 @@ mod backend {
                     });
                 }
                 inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
+                inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
                 if self.shared.block_youtube_shorts.load(Ordering::Relaxed) {
                     inject_youtube_shorts_blocker(frame.as_deref_mut(), true);
                 }
@@ -994,11 +997,13 @@ setTimeout(()=>clearInterval(t),15000);
         frame.execute_java_script(Some(&code), Some(&script_url), 0);
     }
 
-    /// Neutraliza anúncios inline do player do YouTube (ex.: `adPlacements` no JSON)
-    /// silenciando e pulando instantaneamente quando o Adblock está ativo para o YouTube.
+    /// Camada complementar de proteção no player e feed do YouTube (além do `YoutubeJsonPruneFilter`
+    /// na camada HTTP do CEF): oculta slots patrocinados (sem tocar em `#player-ads`, respeitando
+    /// `youtube.com#@##player-ads`) e descarta instantaneamente qualquer fallback/SSAP de anúncio
+    /// preservando mudo e velocidade customizada (`window.__klyroSpeedRate`).
     fn inject_youtube_ad_skip(adblock: &AdblockEngine, frame: Option<&mut Frame>) {
         let Some(frame) = frame else { return };
-        if !adblock.is_enabled() || frame.is_main() == 0 {
+        if !adblock.is_enabled() {
             return;
         }
         let url = CefString::from(&frame.url()).to_string();
@@ -1009,29 +1014,76 @@ setTimeout(()=>clearInterval(t),15000);
             return;
         }
         const YT_SKIP_JS: &str = r#"(()=>{
+const root=document.head||document.documentElement;
+if(root&&!document.getElementById('klyro-yt-ad-css')){
+  const st=document.createElement('style');
+  st.id='klyro-yt-ad-css';
+  st.textContent=`
+ytd-ad-slot-renderer,
+ytd-in-feed-ad-layout-renderer,
+ytd-banner-promo-renderer,
+ytd-statement-banner-renderer,
+ytd-display-ad-renderer,
+ytd-promoted-sparkles-web-renderer,
+ytd-promoted-sparkles-text-search-renderer,
+ytd-promoted-video-renderer,
+ytd-compact-promoted-video-renderer,
+ytd-video-masthead-ad-v3-renderer,
+ytd-primetime-promo-renderer,
+ytd-player-legacy-desktop-watch-ads-renderer,
+ytd-action-companion-ad-renderer,
+ytd-companion-slot-renderer,
+ytm-promoted-sparkles-web-renderer,
+yt-mealbar-promo-renderer,
+#masthead-ad,
+.ytp-ad-overlay-container,
+.ytp-ad-image-overlay,
+.ytp-featured-product,
+ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer),
+.html5-video-player.ad-showing .ytp-ad-player-overlay-layout,
+.html5-video-player.ad-showing .ytp-ad-action-interstitial{
+  display:none!important;
+}
+`;
+  root.appendChild(st);
+}
 if(window.__klyroYtSkip)return;
 window.__klyroYtSkip=true;
 let mutedByKlyro=false;
+let observedPlayer=null;
 const tick=()=>{
-  const player=document.querySelector('#movie_player');
-  const adActive=player&&(player.classList.contains('ad-showing')||player.classList.contains('ad-interrupting'));
-  const v=player&&player.querySelector('video');
+  const player=document.getElementById('movie_player');
+  if(!player)return;
+  if(player!==observedPlayer){
+    observedPlayer=player;
+    try{
+      new MutationObserver(tick).observe(player,{attributes:true,attributeFilter:['class']});
+    }catch(_){}
+  }
+  const adActive=player.classList.contains('ad-showing')||player.classList.contains('ad-interrupting');
+  const v=player.querySelector('video');
   if(!adActive){
     if(v&&mutedByKlyro){v.muted=false;mutedByKlyro=false;}
+    if(v&&typeof window.__klyroApplySpeed==='function')window.__klyroApplySpeed(v);
     return;
   }
+  if(v&&!v.muted){v.muted=true;mutedByKlyro=true;}
+  try{if(typeof player.skipAd==='function')player.skipAd();}catch(_){}
+  try{if(typeof player.finishAd==='function')player.finishAd();}catch(_){}
   if(v){
-    if(!v.muted){v.muted=true;mutedByKlyro=true;}
     try{
-      if(v.readyState>=1&&Number.isFinite(v.duration)&&v.duration>0&&v.currentTime<v.duration-0.1){
+      if(Number.isFinite(v.duration)&&v.duration>0&&v.duration<600&&v.currentTime<v.duration-0.05){
         v.currentTime=v.duration;
       }
     }catch(_){}
   }
-  const skip=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');
-  if(skip)skip.click();
+  for(const btn of player.querySelectorAll('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-ad-skip-button-slot button,.ytp-ad-action-interstitial-slot button,.ytp-ad-overlay-close-button')){
+    try{btn.click();}catch(_){}
+  }
 };
-setInterval(tick,500);
+tick();
+document.addEventListener('yt-navigate-finish',tick,true);
+setInterval(tick,200);
 })();"#;
         let code = CefString::from(YT_SKIP_JS);
         let script_url = CefString::from("klyro://yt-ad-skip");
@@ -1185,6 +1237,56 @@ if(!window.__klyroSpeedHooked){{
         }
     }
 
+    wrap_response_filter! {
+        struct YoutubeJsonResponseFilter {
+            stream: Arc<Mutex<klyro_core::YoutubeJsonPruneStream>>,
+            shared: TabShared,
+        }
+
+        impl ResponseFilter {
+            fn init_filter(&self) -> ::std::os::raw::c_int {
+                1
+            }
+
+            fn filter(
+                &self,
+                data_in: Option<&mut Vec<u8>>,
+                data_in_read: Option<&mut usize>,
+                data_out: Option<&mut Vec<u8>>,
+                data_out_written: Option<&mut usize>,
+            ) -> ResponseFilterStatus {
+                let Some(out_buf) = data_out else {
+                    return ResponseFilterStatus::ERROR;
+                };
+                let Ok(mut guard) = self.stream.lock() else {
+                    return ResponseFilterStatus::ERROR;
+                };
+                let inp_slice = data_in.as_deref().map(|v| v.as_slice());
+                let (in_read, out_written, need_more, replaced) =
+                    guard.process(inp_slice, out_buf.as_mut_slice());
+                if let Some(r) = data_in_read {
+                    *r = in_read;
+                }
+                if let Some(w) = data_out_written {
+                    *w = out_written;
+                }
+                if replaced > 0 {
+                    self.shared.adblock.record_blocked(replaced);
+                    let count = self.shared.blocked.fetch_add(replaced, Ordering::Relaxed) + replaced;
+                    let _ = self.shared.tx.send(BrowserEvent::BlockedCountChanged {
+                        tab_id: self.shared.tab_id,
+                        count,
+                    });
+                }
+                if need_more {
+                    ResponseFilterStatus::NEED_MORE_DATA
+                } else {
+                    ResponseFilterStatus::DONE
+                }
+            }
+        }
+    }
+
     wrap_resource_request_handler! {
         struct KlyroResourceRequest {
             shared: TabShared,
@@ -1235,6 +1337,56 @@ if(!window.__klyroSpeedHooked){{
                     return ReturnValue::CANCEL;
                 }
                 ReturnValue::CONTINUE
+            }
+
+            fn resource_response_filter(
+                &self,
+                browser: Option<&mut Browser>,
+                frame: Option<&mut Frame>,
+                request: Option<&mut Request>,
+                response: Option<&mut Response>,
+            ) -> Option<ResponseFilter> {
+                let req = request?;
+                let req_url = CefString::from(&req.url()).to_string();
+                let rtype = resource_type_str(req.resource_type());
+                let mime_type = response
+                    .map(|r| CefString::from(&r.mime_type()).to_string())
+                    .unwrap_or_default();
+                let mut source_url = if rtype == "document" {
+                    req_url.clone()
+                } else {
+                    frame
+                        .and_then(|f| {
+                            let u = CefString::from(&f.url()).to_string();
+                            if u.is_empty() || u == "about:blank" {
+                                None
+                            } else {
+                                Some(u)
+                            }
+                        })
+                        .or_else(|| {
+                            browser
+                                .and_then(|b| b.main_frame())
+                                .map(|f| CefString::from(&f.url()).to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                if source_url.is_empty() {
+                    source_url = CefString::from(&req.referrer_url()).to_string();
+                }
+
+                if self.shared.adblock.should_filter_youtube_response(
+                    &req_url,
+                    &source_url,
+                    rtype,
+                    &mime_type,
+                ) {
+                    return Some(YoutubeJsonResponseFilter::new(
+                        Arc::new(Mutex::new(klyro_core::YoutubeJsonPruneStream::new())),
+                        self.shared.clone(),
+                    ));
+                }
+                None
             }
         }
     }

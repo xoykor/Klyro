@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Garante binários instalados no perfil do usuário (ex.: ~/.local/bin/bw) mesmo quando iniciado pelo lançador do desktop.
+for extra_bin in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+    if [[ -d "$extra_bin" && ":${PATH:-}:" != *":${extra_bin}:"* ]]; then
+        export PATH="${extra_bin}${PATH:+:$PATH}"
+    fi
+done
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/target/release/klyro"
 if [[ ! -x "$BIN" ]]; then
