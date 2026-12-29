@@ -565,6 +565,7 @@ mod backend {
         host_win: u64,
         host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         pending_destroy_windows: Arc<Mutex<std::collections::HashSet<u64>>>,
+        deferred_destroy_windows: Arc<Mutex<Vec<(u64, std::time::Instant)>>>,
         last_visible: Arc<Mutex<HashMap<TabId, bool>>>,
         active_tab: Arc<Mutex<Option<TabId>>>,
         viewport: Arc<Mutex<ViewportRect>>,
@@ -710,7 +711,13 @@ mod backend {
                             }
                         })
                         .unwrap_or(false);
-                    x11::destroy_window(get_xdisplay().cast(), my_host);
+                    // Apenas desmapeia imediatamente; a destruição real do container X11 é adiada em 1,5 s
+                    // para que o `DesktopWindowTreeHostLinux` e o processo GPU/EGL destruam `cef_xid` antes
+                    // do pai (evita `BadWindow` em `DestroyWindowRequest` e freeze de 20s / `exit_code=512`).
+                    x11::set_window_visible(get_xdisplay().cast(), my_host, false);
+                    if let Ok(mut deferred) = self.shared.deferred_destroy_windows.lock() {
+                        deferred.push((my_host, std::time::Instant::now()));
+                    }
                     if !was_pending && removed_from_active && removed_ours {
                         // Página fechou a si mesma via `window.close()`
                         let _ = self.shared.tx.send(BrowserEvent::BrowserClosed {
@@ -2527,6 +2534,7 @@ if(!window.__klyroSpeedHooked){{
         pub pending_close_tabs: Arc<Mutex<std::collections::HashSet<TabId>>>,
         pub host_windows: Arc<Mutex<HashMap<TabId, u64>>>,
         pub pending_destroy_windows: Arc<Mutex<std::collections::HashSet<u64>>>,
+        pub deferred_destroy_windows: Arc<Mutex<Vec<(u64, std::time::Instant)>>>,
         pub last_visible: Arc<Mutex<HashMap<TabId, bool>>>,
         pub active_tab: Arc<Mutex<Option<TabId>>>,
         pub viewport: Arc<Mutex<ViewportRect>>,
@@ -2560,6 +2568,7 @@ if(!window.__klyroSpeedHooked){{
                 pending_close_tabs: Arc::new(Mutex::new(std::collections::HashSet::new())),
                 host_windows: Arc::new(Mutex::new(HashMap::new())),
                 pending_destroy_windows: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                deferred_destroy_windows: Arc::new(Mutex::new(Vec::new())),
                 last_visible: Arc::new(Mutex::new(HashMap::new())),
                 active_tab: Arc::new(Mutex::new(None)),
                 viewport: Arc::new(Mutex::new(ViewportRect::default())),
@@ -2702,6 +2711,7 @@ if(!window.__klyroSpeedHooked){{
                 host_win: host_xid,
                 host_windows: Arc::clone(&self.host_windows),
                 pending_destroy_windows: Arc::clone(&self.pending_destroy_windows),
+                deferred_destroy_windows: Arc::clone(&self.deferred_destroy_windows),
                 last_visible: Arc::clone(&self.last_visible),
                 active_tab: Arc::clone(&self.active_tab),
                 viewport: Arc::clone(&self.viewport),
@@ -2897,6 +2907,34 @@ impl CefHost {
     }
 
     pub fn poll_events(&self) -> Vec<BrowserEvent> {
+        #[cfg(feature = "cef-backend")]
+        {
+            let ready: Vec<u64> = self
+                .real
+                .deferred_destroy_windows
+                .lock()
+                .ok()
+                .map(|mut list| {
+                    let now = std::time::Instant::now();
+                    let mut done = Vec::new();
+                    let mut i = 0;
+                    while i < list.len() {
+                        if now.duration_since(list[i].1) >= std::time::Duration::from_millis(1500) {
+                            done.push(list.swap_remove(i).0);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    done
+                })
+                .unwrap_or_default();
+            if !ready.is_empty() {
+                let dpy = crate::platform::x11::klyro_display();
+                for win in ready {
+                    crate::platform::x11::destroy_window(dpy, win);
+                }
+            }
+        }
         let mut out = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             out.push(ev);
@@ -3590,6 +3628,11 @@ if(uEl&&user){{setVal(uEl,user);}}
             let dpy = crate::platform::x11::klyro_display();
             if let Ok(mut pending) = self.real.pending_destroy_windows.lock() {
                 for w in pending.drain() {
+                    crate::platform::x11::destroy_window(dpy, w);
+                }
+            }
+            if let Ok(mut deferred) = self.real.deferred_destroy_windows.lock() {
+                for (w, _) in deferred.drain(..) {
                     crate::platform::x11::destroy_window(dpy, w);
                 }
             }
