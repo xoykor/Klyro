@@ -118,6 +118,15 @@ pub mod x11 {
         ) -> std::os::raw::c_int;
         fn XSync(display: *mut Display, discard: std::os::raw::c_int) -> std::os::raw::c_int;
         fn XFlush(display: *mut Display) -> std::os::raw::c_int;
+        fn XQueryTree(
+            display: *mut Display,
+            w: Window,
+            root_return: *mut Window,
+            parent_return: *mut Window,
+            children_return: *mut *mut Window,
+            nchildren_return: *mut std::os::raw::c_uint,
+        ) -> std::os::raw::c_int;
+        fn XFree(data: *mut c_void) -> std::os::raw::c_int;
         fn XInitThreads() -> std::os::raw::c_int;
         fn XOpenDisplay(name: *const std::os::raw::c_char) -> *mut Display;
         fn XkbKeycodeToKeysym(
@@ -187,6 +196,32 @@ pub mod x11 {
         unsafe {
             XDestroyWindow(display, win as Window);
             XFlush(display);
+        }
+    }
+
+    /// Retorna `true` se a janela X11 ainda possui janelas filhas vivas (ex.: `cef_xid`).
+    /// Usado antes de destruir o container pai para não causar `BadWindow` nem crash do processo GPU/EGL.
+    pub fn window_has_children(display: *mut c_void, win: u64) -> bool {
+        if display.is_null() || win == 0 {
+            return false;
+        }
+        unsafe {
+            let mut root: Window = 0;
+            let mut parent: Window = 0;
+            let mut children: *mut Window = std::ptr::null_mut();
+            let mut nchildren: std::os::raw::c_uint = 0;
+            let status = XQueryTree(
+                display,
+                win as Window,
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut nchildren,
+            );
+            if !children.is_null() {
+                XFree(children.cast());
+            }
+            status != 0 && nchildren > 0
         }
     }
 

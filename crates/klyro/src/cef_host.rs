@@ -585,6 +585,36 @@ mod backend {
     }
 
     wrap_life_span_handler! {
+        struct KlyroPopupLifeSpan {}
+
+        impl LifeSpanHandler {
+            fn on_after_created(&self, browser: Option<&mut Browser>) {
+                let xid = browser
+                    .and_then(|b| b.host())
+                    .map(|h| h.window_handle())
+                    .unwrap_or(0);
+                tracing::info!("CEF popup created cef_xid=0x{xid:x}");
+            }
+
+            fn on_before_close(&self, _browser: Option<&mut Browser>) {
+                tracing::info!("CEF popup closed");
+            }
+        }
+    }
+
+    wrap_client! {
+        struct KlyroPopupClient {
+            life_span: LifeSpanHandler,
+        }
+
+        impl Client {
+            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+                Some(self.life_span.clone())
+            }
+        }
+    }
+
+    wrap_life_span_handler! {
         struct KlyroLifeSpan {
             shared: TabShared,
         }
@@ -592,6 +622,9 @@ mod backend {
         impl LifeSpanHandler {
             fn on_after_created(&self, browser: Option<&mut Browser>) {
                 let Some(browser) = browser else { return };
+                if browser.is_popup() != 0 {
+                    return;
+                }
                 let cloned = browser.clone();
                 if let Ok(mut creating) = self.shared.creating_tabs.lock() {
                     creating.remove(&self.shared.tab_id);
@@ -664,6 +697,9 @@ mod backend {
             }
 
             fn on_before_close(&self, browser: Option<&mut Browser>) {
+                if browser.as_ref().is_some_and(|b| b.is_popup() != 0) {
+                    return;
+                }
                 let mut removed_ours = true;
                 if let Ok(mut map) = self.shared.browsers.lock() {
                     if let (Some(existing), Some(closing)) = (map.get(&self.shared.tab_id), browser) {
@@ -738,7 +774,7 @@ mod backend {
                 user_gesture: ::std::os::raw::c_int,
                 _popup_features: Option<&PopupFeatures>,
                 _window_info: Option<&mut WindowInfo>,
-                _client: Option<&mut Option<Client>>,
+                client: Option<&mut Option<Client>>,
                 _settings: Option<&mut BrowserSettings>,
                 _extra_info: Option<&mut Option<DictionaryValue>>,
                 _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
@@ -755,7 +791,10 @@ mod backend {
                         }
                         return 1;
                     }
-                    if is_safe_popup_url(&url_str) {
+                    if is_safe_popup_url(&url_str)
+                        && (target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
+                            || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB)
+                    {
                         let activate =
                             target_disposition != WindowOpenDisposition::NEW_BACKGROUND_TAB;
                         let _ = self.shared.tx.send(BrowserEvent::NewTabRequested {
@@ -763,9 +802,17 @@ mod backend {
                             incognito: self.shared.incognito,
                             activate,
                         });
-                        return 1; // Abre como nova aba vertical em vez de janela popup solta
+                        return 1; // Abre links target=_blank como nova aba vertical
                     }
                 }
+                // Preserva popups nativos (NEW_POPUP / NEW_WINDOW / window.open) para OAuth
+                // mantendo window.opener, BrowsingInstance, postMessage e window.close().
+                if let Some(c) = client {
+                    *c = Some(KlyroPopupClient::new(KlyroPopupLifeSpan::new()));
+                }
+                tracing::info!(
+                    "CEF on_before_popup allowing native popup (user_gesture={user_gesture})"
+                );
                 0
             }
         }
@@ -922,6 +969,7 @@ mod backend {
                 }
                 inject_cosmetic_css(&self.shared.adblock, frame.as_deref_mut());
                 inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
+                inject_shadow_ad_block(&self.shared.adblock, frame.as_deref_mut());
                 if self.shared.block_youtube_shorts.load(Ordering::Relaxed) {
                     inject_youtube_shorts_blocker(frame.as_deref_mut(), true);
                 }
@@ -950,6 +998,7 @@ mod backend {
                 );
                 inject_youtube_pause_on_open(frame.as_deref_mut());
                 inject_youtube_ad_skip(&self.shared.adblock, frame.as_deref_mut());
+                inject_shadow_ad_block(&self.shared.adblock, frame.as_deref_mut());
                 let cur_speed = self
                     .shared
                     .video_speeds
@@ -1336,6 +1385,116 @@ if(!window.__klyroSpeedHooked){{
         }
     }
 
+    fn inject_shadow_ad_block(adblock: &AdblockEngine, frame: Option<&mut Frame>) {
+        let Some(frame) = frame else { return };
+        if !adblock.is_enabled() {
+            return;
+        }
+        let url = CefString::from(&frame.url()).to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        if let Some(host) = klyro_core::extract_host(&url)
+            && adblock.is_host_allowed(&host)
+        {
+            return;
+        }
+        const SCRIPT: &str = r#"(()=>{
+  if (window.__klyroShadowAdBlock) return;
+  window.__klyroShadowAdBlock = true;
+
+  const AD_URL_RE = /(\/_[xz]\/|\/_xa\/|\/_xd\/|adtng\.com|trafficjunky|etahub\.com|flffetre\.net|dzhjmp\.com|srv272a\.com|sffsdvc\.com)/i;
+  const hideEl = (el) => {
+    if (!el || !el.style) return;
+    el.style.setProperty('display', 'none', 'important');
+    el.style.setProperty('visibility', 'hidden', 'important');
+    el.style.setProperty('height', '0px', 'important');
+    el.style.setProperty('overflow', 'hidden', 'important');
+  };
+
+  // Corta fetches de payload de anúncios antes de virarem blob:/data:
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function(input, init) {
+      try {
+        const u = typeof input === 'string' ? input : (input && input.url) || '';
+        if (AD_URL_RE.test(u)) {
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+      } catch (_) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+
+  // Corta XMLHttpRequest de payload de anúncios
+  const origXhrOpen = XMLHttpRequest.prototype.open;
+  const origXhrSend = XMLHttpRequest.prototype.send;
+  if (typeof origXhrOpen === 'function' && typeof origXhrSend === 'function') {
+    XMLHttpRequest.prototype.open = function(method, url) {
+      try {
+        this.__klyroBlockedAd = typeof url === 'string' && AD_URL_RE.test(url);
+      } catch (_) {}
+      return origXhrOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function() {
+      if (this.__klyroBlockedAd) {
+        try { Object.defineProperty(this, 'status', { value: 0 }); } catch (_) {}
+        try { this.abort(); } catch (_) {}
+        return;
+      }
+      return origXhrSend.apply(this, arguments);
+    };
+  }
+
+  const scanRoot = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    try {
+      for (const a of root.querySelectorAll('a[href*="/_z/"], a[href*="adtng.com"], a[href*="trafficjunky"]')) {
+        hideEl(a);
+        if (a.parentElement && a.parentElement !== document.body && a.parentElement !== document.documentElement) {
+          const r = a.parentElement.getBoundingClientRect();
+          if (r.height > 0 && r.height < 420 && r.width < 1100) hideEl(a.parentElement);
+        }
+      }
+      for (const el of root.querySelectorAll('.adsbytrafficjunky, [class*="adsbytrafficjunky"], iframe[src*="trafficjunky"], iframe[src*="adtng.com"]')) {
+        hideEl(el);
+      }
+    } catch (_) {}
+  };
+
+  // Intercepta Shadow DOM aberto E fechado (closed)
+  const origAttachShadow = Element.prototype.attachShadow;
+  if (typeof origAttachShadow === 'function') {
+    Element.prototype.attachShadow = function(init) {
+      const sr = origAttachShadow.call(this, init);
+      const check = () => {
+        scanRoot(sr);
+        try {
+          if (sr.innerHTML && AD_URL_RE.test(sr.innerHTML)) {
+            hideEl(this);
+          } else if (sr.querySelector && sr.querySelector('a[href*="/_z/"], a[href*="adtng"], a[href*="trafficjunky"], img[src^="blob:"]')) {
+            hideEl(this);
+          }
+        } catch (_) {}
+      };
+      try {
+        check();
+        new MutationObserver(check).observe(sr, { childList: true, subtree: true });
+      } catch (_) {}
+      return sr;
+    };
+  }
+
+  scanRoot(document);
+  try {
+    new MutationObserver(() => scanRoot(document)).observe(document.documentElement, { childList: true, subtree: true });
+  } catch (_) {}
+})();"#;
+        let code = CefString::from(SCRIPT);
+        let script_url = CefString::from("klyro://shadow-adblock");
+        frame.execute_java_script(Some(&code), Some(&script_url), 0);
+    }
+
     wrap_response_filter! {
         struct YoutubeJsonResponseFilter {
             stream: Arc<Mutex<klyro_core::YoutubeJsonPruneStream>>,
@@ -1378,6 +1537,48 @@ if(!window.__klyroSpeedHooked){{
                     });
                 }
                 if need_more {
+                    ResponseFilterStatus::NEED_MORE_DATA
+                } else {
+                    ResponseFilterStatus::DONE
+                }
+            }
+        }
+    }
+
+    wrap_response_filter! {
+        struct DocumentScriptletResponseFilter {
+            stream: Arc<Mutex<klyro_core::HtmlScriptletInjectStream>>,
+        }
+
+        impl ResponseFilter {
+            fn init_filter(&self) -> ::std::os::raw::c_int {
+                1
+            }
+
+            fn filter(
+                &self,
+                data_in: Option<&mut Vec<u8>>,
+                data_in_read: Option<&mut usize>,
+                data_out: Option<&mut Vec<u8>>,
+                data_out_written: Option<&mut usize>,
+            ) -> ResponseFilterStatus {
+                let Some(out_buf) = data_out else {
+                    return ResponseFilterStatus::ERROR;
+                };
+                let Ok(mut guard) = self.stream.lock() else {
+                    return ResponseFilterStatus::ERROR;
+                };
+                let inp_slice = data_in.as_deref().map(|v| v.as_slice());
+                let (in_read, out_written, need_more) =
+                    guard.process(inp_slice, out_buf.as_mut_slice());
+                if let Some(r) = data_in_read {
+                    *r = in_read;
+                }
+                if let Some(w) = data_out_written {
+                    *w = out_written;
+                }
+                let has_more_in = inp_slice.is_some_and(|s| in_read < s.len());
+                if need_more || has_more_in {
                     ResponseFilterStatus::NEED_MORE_DATA
                 } else {
                     ResponseFilterStatus::DONE
@@ -1538,8 +1739,10 @@ if(!window.__klyroSpeedHooked){{
                 let req_url = CefString::from(&req.url()).to_string();
                 let rtype = resource_type_str(req.resource_type());
                 let mime_type = response
+                    .as_ref()
                     .map(|r| CefString::from(&r.mime_type()).to_string())
                     .unwrap_or_default();
+                let status = response.as_ref().map(|r| r.status()).unwrap_or(200);
                 let mut source_url = if rtype == "document" {
                     req_url.clone()
                 } else {
@@ -1561,6 +1764,24 @@ if(!window.__klyroSpeedHooked){{
                 };
                 if source_url.is_empty() {
                     source_url = CefString::from(&req.referrer_url()).to_string();
+                }
+
+                if rtype == "document"
+                    && (req_url.starts_with("http://") || req_url.starts_with("https://"))
+                {
+                    let mime_lower = mime_type.to_ascii_lowercase();
+                    let is_html = mime_lower.is_empty()
+                        || mime_lower.starts_with("text/html")
+                        || mime_lower.starts_with("application/xhtml");
+                    let body_ok = status != 204 && status != 304 && !(300..400).contains(&status);
+                    if is_html
+                        && body_ok
+                        && let Some(js) = self.shared.adblock.scriptlet_js_for_url(&req_url)
+                    {
+                        return Some(DocumentScriptletResponseFilter::new(Arc::new(Mutex::new(
+                            klyro_core::HtmlScriptletInjectStream::new(js),
+                        ))));
+                    }
                 }
 
                 if self.shared.adblock.should_filter_youtube_response(
@@ -1645,8 +1866,6 @@ if(!window.__klyroSpeedHooked){{
                 }
                 if target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB
                     || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
-                    || target_disposition == WindowOpenDisposition::NEW_POPUP
-                    || target_disposition == WindowOpenDisposition::NEW_WINDOW
                 {
                     if let Some(url) = target_url {
                         let url_str = url.to_string();
@@ -1665,6 +1884,27 @@ if(!window.__klyroSpeedHooked){{
                 0
             }
 
+            fn resource_request_handler(
+                &self,
+                _browser: Option<&mut Browser>,
+                _frame: Option<&mut Frame>,
+                _request: Option<&mut Request>,
+                _is_navigation: ::std::os::raw::c_int,
+                _is_download: ::std::os::raw::c_int,
+                _request_initiator: Option<&CefString>,
+                _disable_default_handling: Option<&mut ::std::os::raw::c_int>,
+            ) -> Option<ResourceRequestHandler> {
+                Some(KlyroResourceRequest::new(self.shared.clone()))
+            }
+        }
+    }
+
+    wrap_request_context_handler! {
+        struct KlyroContextRequestHandler {
+            shared: TabShared,
+        }
+
+        impl RequestContextHandler {
             fn resource_request_handler(
                 &self,
                 _browser: Option<&mut Browser>,
@@ -2633,7 +2873,7 @@ if(!window.__klyroSpeedHooked){{
                 .lock()
                 .map(|g| *g)
                 .unwrap_or_default();
-            let mut ctx = if incognito {
+            let mut base_ctx = if incognito {
                 let Some(ic) = self.incognito_ctx.clone() else {
                     tracing::error!(
                         "Contexto anônimo indisponível; recusando criar aba anônima no contexto persistente."
@@ -2730,6 +2970,13 @@ if(!window.__klyroSpeedHooked){{
                 pending_dead_key: Arc::new(Mutex::new(None)),
             };
 
+            let mut ctx_handler = KlyroContextRequestHandler::new(shared.clone());
+            let mut ctx = request_context_cef_create_context_shared(
+                base_ctx.as_mut(),
+                Some(&mut ctx_handler),
+            )
+            .or(base_ctx);
+
             let mut client = KlyroClient::new(
                 KlyroLifeSpan::new(shared.clone()),
                 KlyroDisplay::new(shared.clone()),
@@ -2771,9 +3018,13 @@ if(!window.__klyroSpeedHooked){{
         }
 
         pub fn sync_visibility(&self, active: Option<TabId>) {
-            if let Ok(mut act) = self.active_tab.lock() {
+            let active_changed = if let Ok(mut act) = self.active_tab.lock() {
+                let changed = *act != active;
                 *act = active;
-            }
+                changed
+            } else {
+                false
+            };
             let display = x11::klyro_display();
             let rect = self.viewport.lock().map(|g| *g).unwrap_or_default();
             let hosts = self
@@ -2783,25 +3034,12 @@ if(!window.__klyroSpeedHooked){{
                 .unwrap_or_default();
 
             // 1. Garante que TODOS os containers X11 inativos (inclusive os ainda em criação/hibernando)
-            //    sejam desmapeados, e que o container ativo esteja sempre redimensionado e no topo do Z-order.
+            //    sejam desmapeados.
             //    Isso impede que um container cinza (#18181b) de uma aba em criação cubra a aba ativa.
             for (&id, &host_win) in &hosts {
                 if active != Some(id) {
                     x11::set_window_visible(display, host_win, false);
                 }
-            }
-            if let Some(act_id) = active
-                && let Some(&host_win) = hosts.get(&act_id)
-            {
-                x11::move_resize_window(
-                    display,
-                    host_win,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                );
-                x11::set_window_visible(display, host_win, true);
             }
 
             let entries: Vec<(TabId, Browser)> = self
@@ -2810,6 +3048,8 @@ if(!window.__klyroSpeedHooked){{
                 .map(|m| m.iter().map(|(&id, b)| (id, b.clone())).collect())
                 .unwrap_or_default();
 
+            // 2. Redimensiona e mapeia o filho CEF da aba ativa ANTES de mapear/elevar o container pai
+            //    (reduz flash do fundo #18181b).
             for (id, browser) in entries {
                 if let Some(host) = browser.host() {
                     let xid = host.window_handle();
@@ -2826,10 +3066,11 @@ if(!window.__klyroSpeedHooked){{
                     } else if vis_changed {
                         x11::set_window_visible(display, xid, false);
                     }
-                    if vis_changed {
+                    // Força o compositor Viz/XWayland a repintar ao trocar de aba mesmo se `last_visible`
+                    // já estiver `true` (ex.: corrida com `on_after_created` ou recuperação pós-crash de GPU).
+                    if vis_changed || (show && active_changed) {
                         host.was_hidden(i32::from(!show));
                         if show {
-                            // Força o compositor Viz/XWayland a repintar a superfície ao voltar para a aba.
                             host.was_resized();
                         }
                     }
@@ -2837,6 +3078,21 @@ if(!window.__klyroSpeedHooked){{
                         vis.insert(id, show);
                     }
                 }
+            }
+
+            // 3. Redimensiona, mapeia e eleva o container X11 ativo por último (com `XSync`).
+            if let Some(act_id) = active
+                && let Some(&host_win) = hosts.get(&act_id)
+            {
+                x11::move_resize_window(
+                    display,
+                    host_win,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                );
+                x11::set_window_visible(display, host_win, true);
             }
         }
     }
@@ -2909,6 +3165,7 @@ impl CefHost {
     pub fn poll_events(&self) -> Vec<BrowserEvent> {
         #[cfg(feature = "cef-backend")]
         {
+            let dpy = crate::platform::x11::klyro_display();
             let ready: Vec<u64> = self
                 .real
                 .deferred_destroy_windows
@@ -2919,7 +3176,15 @@ impl CefHost {
                     let mut done = Vec::new();
                     let mut i = 0;
                     while i < list.len() {
-                        if now.duration_since(list[i].1) >= std::time::Duration::from_millis(1500) {
+                        let (win, queued_at) = list[i];
+                        let elapsed = now.duration_since(queued_at);
+                        // Só destrói o container pai X11 depois que o Chromium remover `cef_xid`
+                        // (evita `BadWindow` e crash `eglSwapBuffers` no processo GPU/Viz).
+                        // Mantém fallback de 15 s para não vazar XIDs indefinidamente.
+                        let safe_to_destroy = (elapsed >= std::time::Duration::from_millis(2500)
+                            && !crate::platform::x11::window_has_children(dpy, win))
+                            || elapsed >= std::time::Duration::from_millis(15_000);
+                        if safe_to_destroy {
                             done.push(list.swap_remove(i).0);
                         } else {
                             i += 1;
@@ -2928,11 +3193,8 @@ impl CefHost {
                     done
                 })
                 .unwrap_or_default();
-            if !ready.is_empty() {
-                let dpy = crate::platform::x11::klyro_display();
-                for win in ready {
-                    crate::platform::x11::destroy_window(dpy, win);
-                }
+            for win in ready {
+                crate::platform::x11::destroy_window(dpy, win);
             }
         }
         let mut out = Vec::new();

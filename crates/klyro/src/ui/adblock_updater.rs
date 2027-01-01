@@ -1,4 +1,6 @@
-use klyro_core::{AdblockEngine, DEFAULT_FILTER_LISTS};
+use klyro_core::{
+    AdblockEngine, DEFAULT_FILTER_LISTS, DEFAULT_RESOURCES_FILENAME, DEFAULT_RESOURCES_URL,
+};
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
@@ -140,6 +142,33 @@ fn download_all_lists(lists_dir: &PathBuf) -> Result<usize, String> {
             Err(e) => {
                 tracing::warn!("Adblock: falha ao baixar {filename}: {e}");
                 last_err = Some(format!("{filename}: {e}"));
+            }
+        }
+    }
+
+    // Mantém `resources.json` presente sem sobrescrever um bundle local mais completo
+    // (ex.: Brave `resources.json` enriquecido com os scriptlets de `gorhill/uBlock`).
+    let resources_target = lists_dir.join(DEFAULT_RESOURCES_FILENAME);
+    let has_resources = fs::metadata(&resources_target).is_ok_and(|m| m.len() > 1024);
+    if !has_resources {
+        let tmp = lists_dir.join(format!("{DEFAULT_RESOURCES_FILENAME}.tmp"));
+        if let Ok(resp) = agent.get(DEFAULT_RESOURCES_URL).call() {
+            const MAX_RES_BYTES: usize = 20 * 1024 * 1024;
+            let mut raw = Vec::new();
+            let mut reader = resp.into_body().into_reader().take(MAX_RES_BYTES as u64 + 1);
+            if reader.read_to_end(&mut raw).is_ok()
+                && raw.len() > 1024
+                && raw.len() <= MAX_RES_BYTES
+                && serde_json::from_slice::<serde_json::Value>(&raw).is_ok_and(|v| v.is_array())
+                && fs::write(&tmp, &raw).and_then(|_| fs::rename(&tmp, &resources_target)).is_ok()
+            {
+                downloaded += 1;
+                tracing::info!(
+                    "Adblock: {DEFAULT_RESOURCES_FILENAME} baixado ({} KB)",
+                    raw.len() / 1024
+                );
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }

@@ -2,6 +2,7 @@ use crate::url_bar::extract_host;
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
+use adblock::resources::{PermissionMask, Resource};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -9,7 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
+/// Nome do arquivo de recursos/scriptlets (`adblock-rust` JSON) dentro de `lists_dir`.
+pub const DEFAULT_RESOURCES_FILENAME: &str = "resources.json";
+
+/// URL de fallback para download de `resources.json` quando ainda não existe localmente.
+pub const DEFAULT_RESOURCES_URL: &str =
+    "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json";
+
 /// Listas públicas padrão (mesmo ecossistema do uBlock Origin / Brave Shields).
+/// Os arquivos `ublock-*.txt` usam as builds compiladas (`uAssetsCDN/filters/*.min.txt`),
+/// que já expandem todos os `!#include` (ex.: `filters-2020..2027.txt` e regras `+js(...)`).
 pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
     ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
     (
@@ -18,23 +28,23 @@ pub const DEFAULT_FILTER_LISTS: &[(&str, &str)] = &[
     ),
     (
         "ublock-filters.txt",
-        "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/filters.min.txt",
     ),
     (
         "ublock-privacy.txt",
-        "https://ublockorigin.github.io/uAssets/filters/privacy.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/privacy.min.txt",
     ),
     (
         "ublock-unbreak.txt",
-        "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/unbreak.min.txt",
     ),
     (
         "ublock-quick-fixes.txt",
-        "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
     ),
     (
         "ublock-badware.txt",
-        "https://ublockorigin.github.io/uAssets/filters/badware.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/badware.min.txt",
     ),
     (
         "peter-lowe.txt",
@@ -121,7 +131,34 @@ const BUILTIN_RULES: &str = r#"
 ||adsco.re^
 ||syndication.realsrv.com^
 ||a.adtng.com^
+||static.trafficjunky.com^
+||media.trafficjunky.net^
+||flffetre.net^
+||dzhjmp.com^
+||srv272a.com^
+||sffsdvc.com^
+/_z/eyJjbGljayI6
+/_x/aHR0c
+/_xa/ads_batch
+/_xa/tabinfo
+||pornhub.com/_xa/
+||pornhub.com/_xd/
 ||pornhub.com/front/index_ad^
+pornhub.com##a[href*="/_z/"]
+pornhub.com##a[href*="/_x/"]
+pornhub.com##a[href*="a.adtng.com"]
+pornhub.com##a[href*="trafficjunky"]
+pornhub.com##iframe[src*="trafficjunky"]
+pornhub.com##iframe[src*="adtng.com"]
+pornhub.com##ins.adsbytrafficjunky
+pornhub.com##.adsbytrafficjunky
+pornhub.com##.ad-link
+pornhub.com##.ad_box
+pornhub.com##.ad_container
+pornhub.com##div[class*="adsbytrafficjunky"]
+pornhub.com##div:has(> ins.adsbytrafficjunky)
+pornhub.com##div:has(> a[href*="/_z/"])
+pornhub.com##div:has(> a[href*="a.adtng.com"])
 ||deployads.com^
 ||tags-cdn.deployads.com^
 ||myanimelist.net/ms/img/resources/pda/
@@ -184,7 +221,11 @@ impl AdblockEngine {
 
     fn build_engine(lists_dir: &Path) -> (Engine, u64) {
         let mut filter_set = FilterSet::new(false);
-        let opts = ParseOptions::default();
+        let trusted_opts = ParseOptions {
+            permissions: PermissionMask::from_bits(0b1111_1111),
+            ..ParseOptions::default()
+        };
+        let untrusted_opts = ParseOptions::default();
         let mut count = 0u64;
 
         let builtin_count = BUILTIN_RULES
@@ -193,15 +234,25 @@ impl AdblockEngine {
             .filter(|l| !l.is_empty() && !l.starts_with('!'))
             .count() as u64;
         count += builtin_count;
-        filter_set.add_filter_list(BUILTIN_RULES.to_string(), opts);
+        filter_set.add_filter_list(BUILTIN_RULES.to_string(), trusted_opts);
 
-        // Carrega quaisquer arquivos `.txt` adicionais colocados pelo usuário ou atualizador em ~/.local/share/klyro/adblock/
+        // Carrega listas em ~/.local/share/klyro/adblock/ — listas padrão recebem permissões
+        // confiáveis para scriptlets (`+js(...)`); arquivos `.txt` customizados ficam restritos.
         if let Ok(entries) = fs::read_dir(lists_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("txt")
                     && let Ok(content) = fs::read_to_string(&path)
                 {
+                    let is_default = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| DEFAULT_FILTER_LISTS.iter().any(|(f, _)| *f == name));
+                    let opts = if is_default {
+                        trusted_opts
+                    } else {
+                        untrusted_opts
+                    };
                     count += content
                         .lines()
                         .filter(|l| {
@@ -214,7 +265,29 @@ impl AdblockEngine {
             }
         }
 
-        (Engine::new_with_filter_set(filter_set), count)
+        let mut engine = Engine::new_with_filter_set(filter_set);
+
+        let resources_path = lists_dir.join(DEFAULT_RESOURCES_FILENAME);
+        if let Ok(raw) = fs::read_to_string(&resources_path) {
+            match serde_json::from_str::<Vec<Resource>>(&raw) {
+                Ok(resources) => {
+                    tracing::info!(
+                        "Adblock: carregados {} recursos/scriptlets de {}",
+                        resources.len(),
+                        resources_path.display()
+                    );
+                    engine.use_resources(resources);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Adblock: falha ao ler {} ({e})",
+                        resources_path.display()
+                    );
+                }
+            }
+        }
+
+        (engine, count)
     }
 
     pub fn reload_from_dir(&self, lists_dir: &Path) {
@@ -348,6 +421,31 @@ impl AdblockEngine {
         Some(format!(
             "(()=>{{const root=document.head||document.documentElement;if(!root)return;const id='klyro-cosmetic';let s=document.getElementById(id);if(!s){{s=document.createElement('style');s.id=id;root.appendChild(s);}}if(s.textContent!=={css_json}){{s.textContent={css_json};}}}})();"
         ))
+    }
+
+    /// Retorna o JavaScript dos scriptlets (`+js(...)`) do uBlock Origin / Brave para a URL,
+    /// pronto para injeção no início do documento (logo após `<head...>`) antes dos scripts inline.
+    pub fn scriptlet_js_for_url(&self, url: &str) -> Option<String> {
+        if !self.is_enabled() || !Self::is_http_url(url) {
+            return None;
+        }
+        if let Some(host) = extract_host(url)
+            && self.is_host_allowed(&host)
+        {
+            return None;
+        }
+
+        let resources = self
+            .engine
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .url_cosmetic_resources(url);
+        let script = resources.injected_script;
+        if script.trim().is_empty() {
+            None
+        } else {
+            Some(script)
+        }
     }
 
     /// Verifica se a requisição deve ser bloqueada *antes* do download e compilação no V8.
@@ -592,6 +690,216 @@ fn trailing_partial_prefix_len(buf: &[u8]) -> usize {
     0
 }
 
+/// Limite máximo de bytes HTML armazenados enquanto procura o primeiro `<head...>`.
+const SCRIPTLET_HEAD_SCAN_LIMIT: usize = 64 * 1024;
+
+/// Filtro de stream incremental compatível com `CefResponseFilter::Filter` que
+/// injeta `<script>{scriptlet_js}</script>` imediatamente após a primeira tag
+/// `<head...>` do HTML, garantindo que `+js(acs, ...)` e `+js(rmnt, ...)` executem
+/// antes dos scripts inline da página.
+pub struct HtmlScriptletInjectStream {
+    scriptlet_js: Option<String>,
+    scan_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    done_scanning: bool,
+}
+
+impl HtmlScriptletInjectStream {
+    pub fn new(scriptlet_js: String) -> Self {
+        Self {
+            scriptlet_js: if scriptlet_js.trim().is_empty() {
+                None
+            } else {
+                Some(scriptlet_js)
+            },
+            scan_buf: Vec::new(),
+            out_buf: Vec::new(),
+            out_pos: 0,
+            done_scanning: false,
+        }
+    }
+
+    fn flush_out(&mut self, data_out: &mut [u8]) -> usize {
+        let avail = self.out_buf.len().saturating_sub(self.out_pos);
+        if avail == 0 || data_out.is_empty() {
+            return 0;
+        }
+        let n = avail.min(data_out.len());
+        data_out[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+        self.out_pos += n;
+        if self.out_pos >= self.out_buf.len() {
+            self.out_buf.clear();
+            self.out_pos = 0;
+        }
+        n
+    }
+
+    fn finish_with_injection(&mut self, insert_pos: usize) {
+        let js = self.scriptlet_js.take().unwrap_or_default();
+        let safe_js = escape_closing_script_tag(&js);
+        self.out_buf
+            .reserve(self.scan_buf.len() + safe_js.len() + 17);
+        self.out_buf.extend_from_slice(&self.scan_buf[..insert_pos]);
+        self.out_buf.extend_from_slice(b"<script>");
+        self.out_buf.extend_from_slice(safe_js.as_bytes());
+        self.out_buf.extend_from_slice(b"</script>");
+        self.out_buf.extend_from_slice(&self.scan_buf[insert_pos..]);
+        self.scan_buf.clear();
+        self.done_scanning = true;
+    }
+
+    fn finish_passthrough(&mut self) {
+        self.scriptlet_js = None;
+        self.out_buf.append(&mut self.scan_buf);
+        self.done_scanning = true;
+    }
+
+    /// Processa um chunk de entrada (`Some(inp)`) ou flush de overflow/EOF (`None`),
+    /// escrevendo em `data_out` e retornando `(in_read, out_written, need_more_data)`.
+    pub fn process(
+        &mut self,
+        data_in: Option<&[u8]>,
+        data_out: &mut [u8],
+    ) -> (usize, usize, bool) {
+        if data_out.is_empty() {
+            return (0, 0, true);
+        }
+
+        // Se ainda há bytes pendentes em `out_buf` (ex.: scriptlet maior que `data_out`),
+        // drena antes de consumir nova entrada para evitar acúmulo ilimitado em memória.
+        if self.out_pos < self.out_buf.len() {
+            let written = self.flush_out(data_out);
+            let pending = self.out_pos < self.out_buf.len();
+            return (0, written, pending);
+        }
+
+        // Fast-path sem alocação depois que `<head...>` já foi processado (ou descartado).
+        if self.done_scanning || self.scriptlet_js.is_none() {
+            self.done_scanning = true;
+            return match data_in {
+                Some(inp) if !inp.is_empty() => {
+                    let n = inp.len().min(data_out.len());
+                    data_out[..n].copy_from_slice(&inp[..n]);
+                    (n, n, n < inp.len())
+                }
+                _ => (0, 0, false),
+            };
+        }
+
+        match data_in {
+            Some(inp) if !inp.is_empty() => {
+                self.scan_buf.extend_from_slice(inp);
+                if let Some(insert_pos) = find_head_open_tag_end(&self.scan_buf) {
+                    self.finish_with_injection(insert_pos);
+                    let written = self.flush_out(data_out);
+                    let pending = self.out_pos < self.out_buf.len();
+                    (inp.len(), written, pending)
+                } else if self.scan_buf.len() >= SCRIPTLET_HEAD_SCAN_LIMIT {
+                    self.finish_passthrough();
+                    let written = self.flush_out(data_out);
+                    let pending = self.out_pos < self.out_buf.len();
+                    (inp.len(), written, pending)
+                } else {
+                    // Continua acumulando até achar `<head...>` ou atingir o limite de 64 KB.
+                    (inp.len(), 0, true)
+                }
+            }
+            _ => {
+                if let Some(insert_pos) = find_head_open_tag_end(&self.scan_buf) {
+                    self.finish_with_injection(insert_pos);
+                } else {
+                    self.finish_passthrough();
+                }
+                let written = self.flush_out(data_out);
+                let pending = self.out_pos < self.out_buf.len();
+                (0, written, pending)
+            }
+        }
+    }
+}
+
+/// Encontra o índice logo após o `>` da primeira tag `<head>` ou `<head ...>` (case-insensitive).
+/// Não casa com `<header>` nem com tags incompletas sem `>`.
+fn find_head_open_tag_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 6 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + 5 < buf.len() {
+        if buf[i] == b'<'
+            && buf[i + 1].eq_ignore_ascii_case(&b'h')
+            && buf[i + 2].eq_ignore_ascii_case(&b'e')
+            && buf[i + 3].eq_ignore_ascii_case(&b'a')
+            && buf[i + 4].eq_ignore_ascii_case(&b'd')
+        {
+            let next = buf[i + 5];
+            if next == b'>' {
+                return Some(i + 6);
+            }
+            if next.is_ascii_whitespace() {
+                // Avança até o `>` de fechamento respeitando aspas de atributos.
+                let mut j = i + 6;
+                let mut quote: u8 = 0;
+                while j < buf.len() {
+                    let b = buf[j];
+                    if quote != 0 {
+                        if b == quote {
+                            quote = 0;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = b;
+                    } else if b == b'>' {
+                        return Some(j + 1);
+                    }
+                    j += 1;
+                }
+                // Tag `<head ...` ainda incompleta neste chunk.
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Evita que um literal `</script` (case-insensitive) dentro do scriptlet feche a tag antecipadamente.
+fn escape_closing_script_tag(js: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = js.as_bytes();
+    if bytes.len() < 8 {
+        return std::borrow::Cow::Borrowed(js);
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2].eq_ignore_ascii_case(&b's')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 4].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 5].eq_ignore_ascii_case(&b'i')
+            && bytes[i + 6].eq_ignore_ascii_case(&b'p')
+            && bytes[i + 7].eq_ignore_ascii_case(&b't')
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(js.len() + 8));
+            buf.push_str(&js[last..i]);
+            buf.push_str("<\\/");
+            last = i + 2;
+            i += 8;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&js[last..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(js),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +951,39 @@ mod tests {
 
         engine.toggle_host("example.com");
         assert!(engine.cosmetic_js_for_url("https://example.com/page").is_none());
+    }
+
+    #[test]
+    fn blocks_pornhub_xa_ads_and_proxy_domains() {
+        let tmp = std::env::temp_dir().join("klyro_adblock_ph_xa_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&tmp);
+        let engine = AdblockEngine::new(&tmp, true, BTreeSet::new());
+        let src = "https://pt.pornhub.com/view_video.php?viewkey=664b61b4aeae9";
+
+        for blocked in [
+            "https://pt.pornhub.com/_xa/ads_batch?ads=true&channel[context_category]=Cosplay",
+            "https://pt.pornhub.com/_xa/tabinfo?zone_id=2440831&format=directLP&noc=0",
+            "https://static.trafficjunky.com/ab/ads_test.js",
+            "https://media.trafficjunky.net/delivery/js/abp/js1.js",
+            "http://flffetre.net/_x/aHR0cHM6Ly9leGFtcGxlLmNvbQ==",
+            "http://flffetre.net/_z/eyJjbGljayI6Imh0dHBzOi8vYS5hZHRuZy5jb20ifQ==",
+            "https://creative.dzhjmp.com/ad.js",
+            "https://www.sffsdvc.com/track",
+            "https://srv272a.com/x",
+        ] {
+            assert!(
+                engine.should_block(blocked, src, "xmlhttprequest"),
+                "expected blocked: {blocked}"
+            );
+        }
+
+        let js = engine
+            .cosmetic_js_for_url(src)
+            .expect("expected cosmetic JS for pornhub");
+        assert!(js.contains(".adsbytrafficjunky"));
+        assert!(js.contains("ins.adsbytrafficjunky"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -774,5 +1115,95 @@ mod tests {
             "xmlhttprequest",
             "application/json"
         ));
+    }
+
+    #[test]
+    fn loads_resources_json_and_generates_scriptlet_js() {
+        use base64::Engine as _;
+        let tmp = std::env::temp_dir().join("klyro_adblock_scriptlet_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&tmp);
+
+        let scriptlet_body = "window.__klyroTestScriptlet = '{{1}}';";
+        let resource_json = serde_json::json!([{
+            "name": "test-sc.js",
+            "aliases": ["tsc.js"],
+            "kind": { "mime": "application/javascript" },
+            "content": base64::engine::general_purpose::STANDARD.encode(scriptlet_body)
+        }]);
+        fs::write(
+            tmp.join(DEFAULT_RESOURCES_FILENAME),
+            serde_json::to_string(&resource_json).unwrap(),
+        )
+        .unwrap();
+        // Usa o nome de uma lista padrão (confiável) para autorizar scriptlets.
+        fs::write(
+            tmp.join("ublock-filters.txt"),
+            "example.org##+js(tsc, ok_value)\n",
+        )
+        .unwrap();
+
+        let engine = AdblockEngine::new(&tmp, true, BTreeSet::new());
+        let js = engine
+            .scriptlet_js_for_url("https://sub.example.org/page")
+            .expect("expected scriptlet JS for example.org");
+        assert!(js.contains("ok_value"));
+        assert!(engine.scriptlet_js_for_url("https://unrelated.test/").is_none());
+
+        engine.toggle_host("sub.example.org");
+        assert!(engine.scriptlet_js_for_url("https://sub.example.org/page").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn html_scriptlet_inject_stream_handles_split_chunks_and_small_buffers() {
+        let html = b"<!doctype html><html><header>nope</header><HEAD data-a=\"1>2\"><script>window.x=1;</script></HEAD><body>hi</body></html>";
+        let js = "window.__s='</script>';";
+
+        for &(in_step, out_cap) in &[(1usize, 1usize), (3, 7), (5, 32), (17, 128), (1024, 65536)] {
+            let mut stream = HtmlScriptletInjectStream::new(js.to_string());
+            let mut out_all = Vec::new();
+
+            for chunk in html.chunks(in_step) {
+                let mut pos = 0usize;
+                loop {
+                    let mut out_buf = vec![0u8; out_cap];
+                    let (in_read, out_written, need_more) =
+                        stream.process(Some(&chunk[pos..]), &mut out_buf);
+                    out_all.extend_from_slice(&out_buf[..out_written]);
+                    pos += in_read;
+                    if pos < chunk.len() || (out_written == out_cap && need_more) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            loop {
+                let mut out_buf = vec![0u8; out_cap];
+                let (_, out_written, need_more) = stream.process(None, &mut out_buf);
+                out_all.extend_from_slice(&out_buf[..out_written]);
+                if !need_more {
+                    break;
+                }
+            }
+
+            let out = String::from_utf8(out_all).unwrap();
+            let expected = "<!doctype html><html><header>nope</header><HEAD data-a=\"1>2\"><script>window.__s='<\\/script>';</script><script>window.x=1;</script></HEAD><body>hi</body></html>";
+            assert_eq!(out, expected, "step=({in_step},{out_cap})");
+        }
+    }
+
+    #[test]
+    fn html_scriptlet_inject_stream_passes_through_without_head() {
+        let html = b"<html><body>no head tag here</body></html>";
+        let mut stream = HtmlScriptletInjectStream::new("alert(1);".to_string());
+        let mut out_buf = vec![0u8; 4096];
+        let (in_read, out_written, _) = stream.process(Some(html), &mut out_buf);
+        assert_eq!(in_read, html.len());
+        assert_eq!(out_written, 0);
+        let (_, out_written2, need_more) = stream.process(None, &mut out_buf);
+        assert!(!need_more);
+        assert_eq!(&out_buf[..out_written2], html);
     }
 }
