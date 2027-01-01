@@ -1327,6 +1327,12 @@ pub fn build_window(
         let closing_tabs = closing_tabs.clone();
         let tab_revealers = tab_revealers.clone();
         Rc::new(move || {
+            // Se o menu de contexto de abas está aberto, não reconstrói: o popover
+            // é parentado no botão da aba e destruir o anchor deixaria o menu órfão
+            // com grab ativo (cliques "fantasma" selecionando itens do menu).
+            if context_menu::is_tab_menu_open() {
+                return;
+            }
             // Preserva a posição de rolagem antes de esvaziar `tabs_box` (evita o GTK4
             // resetar `vadjustment` para 0 enquanto o novo tamanho ainda não foi medido).
             let target_scroll = pending_scroll_restore
@@ -1438,7 +1444,11 @@ pub fn build_window(
                 let ref_m = rebuild_tabs_ref.clone();
                 let fu_m = grab_url.clone();
                 let w_m = widget.clone();
-                gesture.connect_pressed(move |_, _, _, _| {
+                gesture.connect_released(move |_, _, _, _| {
+                    // Abre o menu no `released`: abrir no `pressed` chama
+                    // `release_focus_to_gtk` (XSetInputFocus) no meio do processamento
+                    // do clique, o que perturba a entrega de eventos de ponteiro e faz o
+                    // menu "clicar duas vezes" e selecionar itens sozinho.
                     if let Some(rb) = ref_m.borrow().clone() {
                         context_menu::show_tab_context_menu(
                             &w_m,

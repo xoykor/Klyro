@@ -6,6 +6,31 @@ use klyro_core::TabId;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Popover do menu de contexto de abas atualmente aberto. Mantido em um
+/// `thread_local` (tudo roda na thread da UI) para que (a) abrir um novo menu
+/// feche o anterior (evita popovers duplicados) e (b) o pump de eventos possa
+/// saber se um menu está aberto e não reconstruir as abas (destruindo o anchor
+/// do popover) enquanto ele está visível.
+thread_local! {
+    static OPEN_TAB_MENU: RefCell<Option<gtk::Popover>> = const { RefCell::new(None) };
+}
+
+/// Fecha o menu de contexto de abas aberto, se houver.
+pub fn dismiss_open_tab_menu() {
+    OPEN_TAB_MENU.with(|cell| {
+        if let Some(pop) = cell.borrow_mut().take() {
+            pop.popdown();
+        }
+    });
+}
+
+/// Indica se há um menu de contexto de abas aberto. Quando verdadeiro,
+/// `rebuild_tabs` não deve reconstruir as abas (destruiria o anchor do popover).
+pub fn is_tab_menu_open() -> bool {
+    OPEN_TAB_MENU
+        .with(|cell| cell.borrow().as_ref().is_some_and(|p| p.property::<bool>("visible")))
+}
+
 /// Constrói e exibe o menu de contexto completo (botão direito) estilo Firefox para uma aba.
 pub fn show_tab_context_menu(
     anchor: &impl IsA<gtk::Widget>,
@@ -16,6 +41,8 @@ pub fn show_tab_context_menu(
     rebuild_tabs: Rc<dyn Fn()>,
     focus_url_bar: Rc<dyn Fn(bool)>,
 ) {
+    // Evita dois menus empilhados: fecha qualquer menu anterior antes de abrir.
+    dismiss_open_tab_menu();
     let (pinned, incognito, muted, hibernated, url, title, is_bookmarked, dup_count, can_reopen, has_below) = {
         let st = state.borrow();
         let Some(tab) = st.tabs.get(tab_id) else {
@@ -42,6 +69,8 @@ pub fn show_tab_context_menu(
     };
 
     // Garante que o popover receba eventos sem o Chromium filho segurar foco.
+    // Chamado no gesto de `released` (antes disto), nunca durante o processamento
+    // do clique, para não perturbar a entrega de eventos de ponteiro.
     cef_host
         .borrow()
         .release_focus_to_gtk(extract_xid(&viewport));
@@ -54,8 +83,25 @@ pub fn show_tab_context_menu(
     popover.add_css_class("klyro-ctx-menu");
     popover.set_parent(anchor);
 
+    // Registra o popover aberto para que abrir um novo menu feche este e para que
+    // `rebuild_tabs` saiba que não deve destruir o anchor enquanto o menu está visível.
+    OPEN_TAB_MENU.with(|cell| {
+        *cell.borrow_mut() = Some(popover.clone());
+    });
+
     let pop_weak = popover.downgrade();
     popover.connect_closed(move |_| {
+        // Limpa o registro apenas se este ainda for o popover aberto.
+        OPEN_TAB_MENU.with(|cell| {
+            let is_current = cell.borrow().as_ref().is_some_and(|p| {
+                pop_weak
+                    .upgrade()
+                    .is_some_and(|w| w == *p)
+            });
+            if is_current {
+                *cell.borrow_mut() = None;
+            }
+        });
         if let Some(p) = pop_weak.upgrade() {
             p.unparent();
         }
