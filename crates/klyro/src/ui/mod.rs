@@ -358,9 +358,11 @@ pub fn build_window(
     let theme_anim_gen = Rc::new(Cell::new(0u64));
     let open_perm_origins: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
 
+    gtk::Window::set_default_icon_name("br.klyro.Browser");
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Klyro")
+        .icon_name("br.klyro.Browser")
         .default_width(1360)
         .default_height(840)
         .build();

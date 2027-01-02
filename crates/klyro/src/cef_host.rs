@@ -593,6 +593,9 @@ mod backend {
                     .and_then(|b| b.host())
                     .map(|h| h.window_handle())
                     .unwrap_or(0);
+                if xid != 0 {
+                    x11::set_window_branding(x11::klyro_display(), xid);
+                }
                 tracing::info!("CEF popup created cef_xid=0x{xid:x}");
             }
 
@@ -1104,11 +1107,11 @@ const origPlay=HTMLMediaElement.prototype.play;
 HTMLMediaElement.prototype.play=function(){
   if(!unlocked&&this instanceof HTMLVideoElement&&isWatch()){
     try{this.pause();}catch(_){}
-    return Promise.reject(new DOMException('Paused by Klyro until user interaction','NotAllowedError'));
+    return Promise.resolve();
   }
   return origPlay.apply(this,arguments);
 };
-const unlockSelector='#movie_player,video,a[href],ytd-thumbnail,ytd-rich-item-renderer,yt-lockup-view-model,.ytp-play-button,.ytp-large-play-button';
+const unlockSelector='#movie_player,video,a[href],ytd-thumbnail,ytd-rich-item-renderer,yt-lockup-view-model,.ytp-play-button,.ytp-large-play-button,yt-confirm-dialog-renderer,tp-yt-paper-dialog,#confirm-button';
 const onPointer=(e)=>{
   if(!e.isTrusted)return;
   if(e.type!=='touchstart'&&e.button!==0)return;

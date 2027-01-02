@@ -118,6 +118,26 @@ pub mod x11 {
         ) -> std::os::raw::c_int;
         fn XSync(display: *mut Display, discard: std::os::raw::c_int) -> std::os::raw::c_int;
         fn XFlush(display: *mut Display) -> std::os::raw::c_int;
+        fn XInternAtom(
+            display: *mut Display,
+            atom_name: *const std::os::raw::c_char,
+            only_if_exists: std::os::raw::c_int,
+        ) -> std::os::raw::c_ulong;
+        fn XChangeProperty(
+            display: *mut Display,
+            window: Window,
+            property: std::os::raw::c_ulong,
+            type_: std::os::raw::c_ulong,
+            format: std::os::raw::c_int,
+            mode: std::os::raw::c_int,
+            data: *const u8,
+            nelements: std::os::raw::c_int,
+        ) -> std::os::raw::c_int;
+        fn XSetClassHint(
+            display: *mut Display,
+            window: Window,
+            class_hints: *mut XClassHint,
+        ) -> std::os::raw::c_int;
         fn XQueryTree(
             display: *mut Display,
             w: Window,
@@ -273,6 +293,107 @@ pub mod x11 {
     pub fn klyro_display() -> *mut c_void {
         static DPY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         *DPY.get_or_init(|| unsafe { XOpenDisplay(std::ptr::null()) as usize }) as *mut c_void
+    }
+
+    #[repr(C)]
+    struct XClassHint {
+        res_name: *mut std::os::raw::c_char,
+        res_class: *mut std::os::raw::c_char,
+    }
+
+    const XA_CARDINAL: std::os::raw::c_ulong = 6;
+    const PROP_MODE_REPLACE: std::os::raw::c_int = 0;
+
+    fn net_wm_icon_data() -> &'static [std::os::raw::c_ulong] {
+        static ICON: std::sync::OnceLock<Vec<std::os::raw::c_ulong>> = std::sync::OnceLock::new();
+        ICON.get_or_init(|| {
+            const PNG_BYTES: &[u8] = include_bytes!("../../../assets/br.klyro.Browser-48.png");
+            let mut decoder = png::Decoder::new(std::io::Cursor::new(PNG_BYTES));
+            decoder.set_transformations(png::Transformations::normalize_to_color8());
+            let Ok(mut reader) = decoder.read_info() else {
+                return Vec::new();
+            };
+            let mut buf = vec![0u8; reader.output_buffer_size()];
+            let Ok(info) = reader.next_frame(&mut buf) else {
+                return Vec::new();
+            };
+            let pixels = &buf[..info.buffer_size()];
+            let mut out = Vec::with_capacity(2 + (info.width * info.height) as usize);
+            out.push(info.width as std::os::raw::c_ulong);
+            out.push(info.height as std::os::raw::c_ulong);
+            let stride = match info.color_type {
+                png::ColorType::Rgba => 4,
+                png::ColorType::Rgb => 3,
+                _ => return Vec::new(),
+            };
+            for px in pixels.chunks_exact(stride) {
+                let (r, g, b, a) = if stride == 4 {
+                    (px[0], px[1], px[2], px[3])
+                } else {
+                    (px[0], px[1], px[2], 255)
+                };
+                let argb = ((a as u32) << 24)
+                    | ((r as u32) << 16)
+                    | ((g as u32) << 8)
+                    | (b as u32);
+                out.push(argb as std::os::raw::c_ulong);
+            }
+            out
+        })
+    }
+
+    /// Define `_NET_WM_ICON` e `WM_CLASS=klyro` em janelas X11 criadas pelo CEF
+    /// (popups OAuth e DevTools), evitando ícone ausente ou do Chromium na barra de tarefas.
+    pub fn set_window_branding(display: *mut c_void, win: u64) {
+        if display.is_null() || win == 0 {
+            return;
+        }
+        let icon = net_wm_icon_data();
+        unsafe {
+            let atom = XInternAtom(display, c"_NET_WM_ICON".as_ptr(), 0);
+            let mut class_name = *b"klyro\0";
+            let mut hint = XClassHint {
+                res_name: class_name.as_mut_ptr() as *mut std::os::raw::c_char,
+                res_class: class_name.as_mut_ptr() as *mut std::os::raw::c_char,
+            };
+
+            let mut cur = win as Window;
+            for _ in 0..4 {
+                XSetClassHint(display, cur, &mut hint);
+                if atom != 0 && !icon.is_empty() {
+                    XChangeProperty(
+                        display,
+                        cur,
+                        atom,
+                        XA_CARDINAL,
+                        32,
+                        PROP_MODE_REPLACE,
+                        icon.as_ptr() as *const u8,
+                        icon.len() as std::os::raw::c_int,
+                    );
+                }
+                let mut root: Window = 0;
+                let mut parent: Window = 0;
+                let mut children: *mut Window = std::ptr::null_mut();
+                let mut nchildren: std::os::raw::c_uint = 0;
+                let ok = XQueryTree(
+                    display,
+                    cur,
+                    &mut root,
+                    &mut parent,
+                    &mut children,
+                    &mut nchildren,
+                );
+                if !children.is_null() {
+                    XFree(children as *mut c_void);
+                }
+                if ok == 0 || parent == 0 || parent == root {
+                    break;
+                }
+                cur = parent;
+            }
+            XFlush(display);
+        }
     }
 
     /// Converte um keycode X11 em keysym usando o mapa XKB ativo.
