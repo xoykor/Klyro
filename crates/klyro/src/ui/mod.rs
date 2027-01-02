@@ -367,6 +367,45 @@ pub fn build_window(
         .default_height(840)
         .build();
 
+    let last_media_tab: Rc<Cell<Option<TabId>>> = Rc::new(Cell::new(None));
+    let mpris = {
+        let st_m = state.clone();
+        let host_m = cef_host.clone();
+        let last_m = last_media_tab.clone();
+        crate::mpris::MprisHandle::register(&window, move |method| {
+            let target_tab = {
+                let st = st_m.borrow();
+                st.tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.is_audible)
+                    .map(|t| t.id)
+                    .or_else(|| last_m.get())
+                    .or_else(|| st.tabs.active_id())
+            };
+            let Some(tid) = target_tab else { return };
+            let js = match method {
+                "PlayPause" => {
+                    "(()=>{const v=[...document.querySelectorAll('video,audio')].find(m=>m.readyState>0)||document.querySelector('video,audio');if(v){if(v.paused)v.play();else v.pause();}})();"
+                }
+                "Play" => {
+                    "(()=>{const v=[...document.querySelectorAll('video,audio')].find(m=>m.readyState>0)||document.querySelector('video,audio');if(v&&v.paused)v.play();})();"
+                }
+                "Pause" | "Stop" => {
+                    "(()=>{document.querySelectorAll('video,audio').forEach(m=>{if(!m.paused)m.pause();});})();"
+                }
+                "Next" => {
+                    "(()=>{const b=document.querySelector('.ytp-next-button,[aria-label*=\"Next\" i],[aria-label*=\"Próximo\" i]');if(b)b.click();})();"
+                }
+                "Previous" => {
+                    "(()=>{const b=document.querySelector('.ytp-prev-button,[aria-label*=\"Previous\" i],[aria-label*=\"Anterior\" i]');if(b)b.click();})();"
+                }
+                _ => return,
+            };
+            host_m.borrow().eval_js(tid, js);
+        })
+    };
+
     let download_ids: Rc<RefCell<HashMap<u32, (i64, String, bool)>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let dl_progress_map: Rc<RefCell<HashMap<u32, (i64, i64)>>> =
@@ -4428,6 +4467,18 @@ pub fn build_window(
                 rebuild();
             } else {
                 refresh();
+            }
+            {
+                let st = state.borrow();
+                let audible = st.tabs.tabs().iter().find(|t| t.is_audible);
+                if let Some(t) = audible {
+                    last_media_tab.set(Some(t.id));
+                    mpris.update(true, true, t.id, &t.title, &t.url);
+                } else if let Some(tid) = last_media_tab.get().and_then(|id| st.tabs.get(id)) {
+                    mpris.update(false, true, tid.id, &tid.title, &tid.url);
+                } else if let Some(act) = st.tabs.active_id().and_then(|id| st.tabs.get(id)) {
+                    mpris.update(false, false, act.id, &act.title, &act.url);
+                }
             }
             gtk::glib::ControlFlow::Continue
         });

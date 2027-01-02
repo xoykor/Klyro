@@ -103,6 +103,7 @@ pub fn build_cef_switches(cfg: &KlyroConfig) -> Vec<(String, Option<String>)> {
         "AutofillServerCommunication",
         "FedCm",
         "MediaEngagementBypassAutoplayPolicies",
+        "HardwareMediaKeyHandling",
         "SubresourceFilter",
     ];
 

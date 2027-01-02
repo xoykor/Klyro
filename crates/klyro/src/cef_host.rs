@@ -3414,6 +3414,30 @@ impl CefHost {
         }
     }
 
+    pub fn eval_js(&self, tab_id: TabId, script: &str) {
+        #[cfg(feature = "cef-backend")]
+        {
+            use cef::{ImplBrowser, ImplFrame};
+            let browser = self
+                .real
+                .browsers
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(frame) = browser.main_frame()
+            {
+                let code = cef::CefString::from(script);
+                let url = cef::CefString::from("klyro://mpris");
+                frame.execute_java_script(Some(&code), Some(&url), 0);
+            }
+        }
+        #[cfg(not(feature = "cef-backend"))]
+        {
+            let _ = (tab_id, script);
+        }
+    }
+
     pub fn find(
         &self,
         tab_id: TabId,

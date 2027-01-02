@@ -1,4 +1,5 @@
 mod cef_host;
+mod mpris;
 mod platform;
 mod ui;
 
