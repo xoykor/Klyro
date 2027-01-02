@@ -4473,11 +4473,26 @@ pub fn build_window(
                 let audible = st.tabs.tabs().iter().find(|t| t.is_audible);
                 if let Some(t) = audible {
                     last_media_tab.set(Some(t.id));
-                    mpris.update(true, true, t.id, &t.title, &t.url);
+                    mpris.update(
+                        true,
+                        true,
+                        t.id,
+                        &t.title,
+                        &t.url,
+                        t.favicon_url.as_deref(),
+                    );
                 } else if let Some(tid) = last_media_tab.get().and_then(|id| st.tabs.get(id)) {
-                    mpris.update(false, true, tid.id, &tid.title, &tid.url);
-                } else if let Some(act) = st.tabs.active_id().and_then(|id| st.tabs.get(id)) {
-                    mpris.update(false, false, act.id, &act.title, &act.url);
+                    mpris.update(
+                        false,
+                        true,
+                        tid.id,
+                        &tid.title,
+                        &tid.url,
+                        tid.favicon_url.as_deref(),
+                    );
+                } else {
+                    last_media_tab.set(None);
+                    mpris.update(false, false, 0, "", "", None);
                 }
             }
             gtk::glib::ControlFlow::Continue

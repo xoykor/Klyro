@@ -27,10 +27,15 @@ const MPRIS_XML: &str = r#"
     <property name="PlaybackStatus" type="s" access="read"/>
     <property name="Metadata" type="a{sv}" access="read"/>
     <property name="Volume" type="d" access="readwrite"/>
+    <property name="Rate" type="d" access="readwrite"/>
+    <property name="MinimumRate" type="d" access="read"/>
+    <property name="MaximumRate" type="d" access="read"/>
+    <property name="Position" type="x" access="read"/>
     <property name="CanGoNext" type="b" access="read"/>
     <property name="CanGoPrevious" type="b" access="read"/>
     <property name="CanPlay" type="b" access="read"/>
     <property name="CanPause" type="b" access="read"/>
+    <property name="CanSeek" type="b" access="read"/>
     <property name="CanControl" type="b" access="read"/>
   </interface>
 </node>
@@ -41,6 +46,7 @@ struct MprisSnapshot {
     status: &'static str,
     title: String,
     url: String,
+    art_url: String,
     track_id: String,
 }
 
@@ -50,6 +56,7 @@ impl Default for MprisSnapshot {
             status: "Stopped",
             title: String::new(),
             url: String::new(),
+            art_url: default_art_url().to_string(),
             track_id: "/br/klyro/Browser/track/0".to_string(),
         }
     }
@@ -68,18 +75,111 @@ struct MprisInner {
     _owner_id: Option<gio::OwnerId>,
 }
 
+fn default_art_url() -> &'static str {
+    static ART: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ART.get_or_init(|| {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+        if let Some(p) = base {
+            let icon = p.join("icons/hicolor/128x128/apps/br.klyro.Browser.png");
+            if icon.is_file() {
+                return format!("file://{}", icon.display());
+            }
+        }
+        String::new()
+    })
+}
+
+fn artist_from_url(url: &str) -> &'static str {
+    if url.contains("youtube.com") || url.contains("youtu.be") {
+        "YouTube"
+    } else if url.contains("twitch.tv") {
+        "Twitch"
+    } else if url.contains("spotify.com") {
+        "Spotify"
+    } else if url.contains("soundcloud.com") {
+        "SoundCloud"
+    } else {
+        "Klyro"
+    }
+}
+
+fn youtube_video_id(url: &str) -> Option<&str> {
+    if let Some(rest) = url.split("v=").nth(1) {
+        let id = rest.split(['&', '#', '/']).next().unwrap_or("");
+        if id.len() == 11 {
+            return Some(id);
+        }
+    }
+    for prefix in ["youtu.be/", "/shorts/", "/live/", "/embed/"] {
+        if let Some(rest) = url.split(prefix).nth(1) {
+            let id = rest.split(['?', '&', '#', '/']).next().unwrap_or("");
+            if id.len() == 11 {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_art_url(has_media: bool, url: &str, favicon_url: Option<&str>) -> String {
+    if has_media {
+        if (url.contains("youtube.com") || url.contains("youtu.be"))
+            && let Some(vid) = youtube_video_id(url)
+        {
+            return format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
+        }
+        if let Some(fav) = favicon_url
+            && !fav.is_empty()
+        {
+            return fav.to_string();
+        }
+    }
+    default_art_url().to_string()
+}
+
 fn metadata_variant(snap: &MprisSnapshot) -> glib::Variant {
     let dict = glib::VariantDict::new(None);
     if let Ok(path) = glib::variant::ObjectPath::try_from(snap.track_id.as_str()) {
         dict.insert("mpris:trackid", path);
     }
     if !snap.title.is_empty() {
-        dict.insert("xesam:title", snap.title.as_str());
+        let clean_title = snap
+            .title
+            .strip_suffix(" - YouTube")
+            .unwrap_or(snap.title.as_str());
+        dict.insert("xesam:title", clean_title);
+        dict.insert("xesam:artist", vec![artist_from_url(&snap.url)]);
     }
     if !snap.url.is_empty() {
         dict.insert("xesam:url", snap.url.as_str());
     }
+    if !snap.art_url.is_empty() {
+        dict.insert("mpris:artUrl", snap.art_url.as_str());
+    }
     dict.end()
+}
+
+fn emit_player_properties(conn: &gio::DBusConnection, snap: &MprisSnapshot) {
+    let changed = glib::VariantDict::new(None);
+    changed.insert("PlaybackStatus", snap.status);
+    changed.insert_value("Metadata", &metadata_variant(snap));
+    let invalidated: [&str; 0] = [];
+    // `tuple_from_iter` mantém `changed.end()` como `a{sv}` direto (assinatura `(sa{sv}as)`),
+    // evitando encapsulamento extra em `v` que faria o QtDBus/Plasma ignorar o sinal.
+    let params = glib::Variant::tuple_from_iter([
+        "org.mpris.MediaPlayer2.Player".to_variant(),
+        changed.end(),
+        invalidated.as_slice().to_variant(),
+    ]);
+    let _ = conn.emit_signal(
+        None,
+        "/org/mpris/MediaPlayer2",
+        "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        Some(&params),
+    );
 }
 
 impl MprisHandle {
@@ -151,7 +251,9 @@ impl MprisHandle {
                         match prop {
                             "PlaybackStatus" => guard.snapshot.status.to_variant(),
                             "Metadata" => metadata_variant(&guard.snapshot),
-                            "Volume" => 1.0f64.to_variant(),
+                            "Volume" | "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
+                            "Position" => 0i64.to_variant(),
+                            "CanSeek" => false.to_variant(),
                             "CanGoNext" | "CanGoPrevious" | "CanPlay" | "CanPause" | "CanControl" => {
                                 true.to_variant()
                             }
@@ -159,6 +261,11 @@ impl MprisHandle {
                         }
                     })
                     .build();
+
+                let initial = inner_acquired.borrow().snapshot.clone();
+                if initial.status != "Stopped" || !initial.title.is_empty() {
+                    emit_player_properties(&conn, &initial);
+                }
             },
             |_conn, _name| {},
             |_conn, _name| {},
@@ -168,7 +275,15 @@ impl MprisHandle {
         Self { inner }
     }
 
-    pub fn update(&self, is_playing: bool, has_media: bool, tab_id: u64, title: &str, url: &str) {
+    pub fn update(
+        &self,
+        is_playing: bool,
+        has_media: bool,
+        tab_id: u64,
+        title: &str,
+        url: &str,
+        favicon_url: Option<&str>,
+    ) {
         let status = if is_playing {
             "Playing"
         } else if has_media {
@@ -176,11 +291,16 @@ impl MprisHandle {
         } else {
             "Stopped"
         };
-        let next = MprisSnapshot {
-            status,
-            title: title.to_string(),
-            url: url.to_string(),
-            track_id: format!("/br/klyro/Browser/track/{tab_id}"),
+        let next = if has_media {
+            MprisSnapshot {
+                status,
+                title: title.to_string(),
+                url: url.to_string(),
+                art_url: resolve_art_url(true, url, favicon_url),
+                track_id: format!("/br/klyro/Browser/track/{tab_id}"),
+            }
+        } else {
+            MprisSnapshot::default()
         };
         let conn = {
             let mut guard = self.inner.borrow_mut();
@@ -191,23 +311,7 @@ impl MprisHandle {
             guard.conn.clone()
         };
         if let Some(conn) = conn {
-            let changed = glib::VariantDict::new(None);
-            changed.insert("PlaybackStatus", next.status);
-            changed.insert_value("Metadata", &metadata_variant(&next));
-            let invalidated: Vec<&str> = Vec::new();
-            let params = (
-                "org.mpris.MediaPlayer2.Player",
-                changed.end(),
-                invalidated.as_slice(),
-            )
-                .to_variant();
-            let _ = conn.emit_signal(
-                None,
-                "/org/mpris/MediaPlayer2",
-                "org.freedesktop.DBus.Properties",
-                "PropertiesChanged",
-                Some(&params),
-            );
+            emit_player_properties(&conn, &next);
         }
     }
 }
