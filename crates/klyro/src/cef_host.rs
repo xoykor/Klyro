@@ -2057,7 +2057,7 @@ if(!window.__klyroSpeedHooked){{
         impl ContextMenuHandler {
             fn on_before_context_menu(
                 &self,
-                _browser: Option<&mut Browser>,
+                browser: Option<&mut Browser>,
                 _frame: Option<&mut Frame>,
                 params: Option<&mut ContextMenuParams>,
                 model: Option<&mut MenuModel>,
@@ -2065,6 +2065,17 @@ if(!window.__klyroSpeedHooked){{
                 let (Some(params), Some(model)) = (params, model) else {
                     return;
                 };
+                // Garante que o foco X11 esteja no Chromium antes do CEF abrir o menu de contexto
+                // (evita que o menu falhe silenciosamente quando a barra de URL/GTK ainda segurava foco).
+                self.shared.gtk_holds_focus.store(false, Ordering::Relaxed);
+                let _ = self.shared.tx.send(BrowserEvent::BrowserFocused);
+                if let Some(host) = browser.and_then(|b| b.host()) {
+                    let xid = host.window_handle();
+                    if xid != 0 {
+                        x11::set_input_focus(get_xdisplay().cast(), xid);
+                    }
+                    host.set_focus(1);
+                }
                 let mut idx = 0usize;
                 let link_url = extract_link_url(params);
                 if !link_url.is_empty() {
